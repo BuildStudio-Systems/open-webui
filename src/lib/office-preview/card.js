@@ -8,6 +8,11 @@ const labels={
   en:['Preview','Loading…','Preview unavailable. Download the original.','Worksheet','Empty worksheet','Showing part of the content.','No body text','No visible worksheets'],
   ja:['プレビュー','読み込み中…','プレビューできません。原本をダウンロードしてください。','シート','空のシート','一部の内容を表示しています。','本文はありません','表示できるシートはありません']
 };
+const unavailable = {
+  zh:'链接已失效或你没有访问权限，请检查账号或重新获取附件。',
+  en:'Link expired or access denied. Check your account or request a new attachment.',
+  ja:'リンクが無効か、アクセス権がありません。アカウントを確認するか、添付ファイルを再取得してください。'
+};
 function element(tag,text) {
   const el=document.createElement(tag);
   if(text!==undefined) el.textContent=text;
@@ -80,7 +85,13 @@ class OfficeCard extends HTMLElement {
           body.append(doc);
           if(result.truncated) body.append(element('p',t[5]));
         }
-      } catch {if(!controller.signal.aborted)body.textContent=t[2]}
+       } catch (error) {
+        if (!controller.signal.aborted) {
+          const lang = document.documentElement.lang?.slice(0,2);
+          body.textContent = error.message === 'Attachment unavailable, expired, or access denied'
+            ? unavailable[lang] || unavailable.en : t[2];
+        }
+      }
       finally {clearTimeout(timer);if(this.controller===controller)this.cancel()}
     };
   }

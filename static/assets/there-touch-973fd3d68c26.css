@@ -1,0 +1,50 @@
+/* Keep the image and its download action in separate flex items. */
+div.group:has(> button > img[data-cy="image"]):has(> button ~ button:last-child) {
+	max-width: 100%;
+	column-gap: 0.5rem;
+}
+button:has(> img[data-cy="image"]):has(~ button:last-child) {
+	width: auto;
+	min-width: 0;
+}
+button:has(> img[data-cy="image"]) ~ button:last-child {
+	position: static;
+	flex: none;
+	white-space: nowrap;
+}
+
+/* One download action next to the file or thumbnail. */
+.there-download-icon, button:has(> img[data-cy="image"]) ~ button:last-child {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 0;
+}
+.there-download-icon::before, button:has(> img[data-cy="image"]) ~ button:last-child::before {
+  content: "";
+  width: 20px;
+  height: 20px;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'/%3E%3C/svg%3E") center/contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'/%3E%3C/svg%3E") center/contain no-repeat;
+}
+
+/* Keep the native disclosure marker and a full finger-sized target. */
+there-office-preview summary {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  min-width: min(100%, 44px);
+  min-height: 44px;
+  line-height: 24px;
+  padding: 10px 8px;
+}
+there-office-preview summary:focus-visible, .there-download-icon:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+  border-radius: 6px;
+}

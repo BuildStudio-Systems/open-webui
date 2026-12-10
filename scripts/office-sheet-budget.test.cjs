@@ -8,7 +8,7 @@ const XLSX = require('xlsx');
 test('long first sheet leaves room for later visible sheets in the shipped worker', async () => {
   const read = file => fs.readFileSync(path.resolve(__dirname, '..', file), 'utf8');
   const card = read('src/app.html').match(/office-card-[a-f0-9]+\.js/)[0];
-  const parser = read('static/static/' + card).match(/office-parser-[a-f0-9]+\.js/)[0];
+  const parser = read('static/assets/' + card).match(/office-parser-[a-f0-9]+\.js/)[0];
   let result;
   const box = {console, Uint8Array, ArrayBuffer, setTimeout, clearTimeout, TextEncoder,
     TextDecoder, setImmediate, clearImmediate, Buffer, postMessage: data => { result = data; }};

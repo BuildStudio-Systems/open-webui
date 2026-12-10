@@ -1,0 +1,14 @@
+/* Keep the image and its download action in separate flex items. */
+div.group:has(> button > img[data-cy="image"]):has(> button ~ button:last-child) {
+	max-width: 100%;
+	column-gap: 0.5rem;
+}
+button:has(> img[data-cy="image"]):has(~ button:last-child) {
+	width: auto;
+	min-width: 0;
+}
+button:has(> img[data-cy="image"]) ~ button:last-child {
+	position: static;
+	flex: none;
+	white-space: nowrap;
+}

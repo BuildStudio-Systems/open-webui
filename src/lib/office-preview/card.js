@@ -52,7 +52,7 @@ class OfficeCard extends HTMLElement {
         if(result.sheets) {
           const select=element('select');
           select.setAttribute('aria-label',t[3]);
-          select.style.cssText='max-width:100%;color:CanvasText;background:Canvas';
+          select.style.cssText='max-width:100%;min-height:44px;font-size:16px;color:CanvasText;background:Canvas;position:sticky;top:0';
           result.sheets.forEach((sheet,i)=>{const opt=element('option',sheet.name);opt.value=String(i);select.append(opt)});
           if(!result.sheets.length){body.textContent=t[7];return}
           const grid=element('div');
@@ -60,6 +60,8 @@ class OfficeCard extends HTMLElement {
           function show(){
             const sheet=result.sheets[Number(select.value)];
             grid.replaceChildren();
+            grid.scrollLeft=0;
+            body.scrollTop=0;
             const table=element('table');
             table.setAttribute('aria-label',sheet.name);
             for(const row of sheet.rows){

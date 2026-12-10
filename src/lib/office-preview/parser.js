@@ -43,31 +43,59 @@ self.onmessage = async ({ data: { bytes, extension } }) => {
       return;
     }
     const wb = XLSX.read(xml, {type:'array', sheetRows:201, cellHTML:false, cellFormula:false});
-    const sheets = [];
-    let budget = 200000;
-    for (const [idx,name] of wb.SheetNames.entries()) {
-      if (wb.Workbook?.Sheets?.[idx]?.Hidden) continue;
-      const sheet = wb.Sheets[name], rows = [];
-      let truncated = false;
-      if (sheet['!ref']) {
-        const range = XLSX.utils.decode_range(sheet['!fullref'] || sheet['!ref']);
-        const endR = Math.min(range.e.r,199), endC = Math.min(range.e.c,31);
-        truncated = range.e.r > endR || range.e.c > endC;
-        for (let r=0; r<=endR && budget>0; r++) {
-          const row = [];
-          for (let c=0; c<=endC && budget>0; c++) {
-            const cell = sheet[XLSX.utils.encode_cell({r,c})];
-            const raw = cell ? XLSX.utils.format_cell(cell) : '';
-            const value = raw.slice(0,Math.min(2000,budget));
-            truncated ||= raw.length > value.length;
-            budget -= 1 + value.length;
-            row.push(value);
-          }
-          rows.push(row);
-        }
-      }
-      sheets.push({name,rows,truncated:truncated || budget<=0});
+    const visible = wb.SheetNames.filter((name, index) => !wb.Workbook?.Sheets?.[index]?.Hidden);
+    const sheets = new Array(visible.length);
+    // Reserve a fair share for later sheets, then return unused space to truncated ones.
+    let remaining = 200000;
+    const pending = [];
+    for (const [index, name] of visible.entries()) {
+      const allowance = Math.floor(remaining / (visible.length - index));
+      const preview = readSheet(wb.Sheets[name], name, allowance);
+      remaining -= preview.used;
+      if (preview.exhausted) pending.push(index);
+      sheets[index] = preview;
+    }
+    for (const [offset, index] of pending.entries()) {
+      if (!remaining) break;
+      const extra = Math.floor(remaining / (pending.length - offset));
+      const previous = sheets[index];
+      const preview = readSheet(wb.Sheets[previous.name], previous.name, previous.used + extra);
+      remaining -= preview.used - previous.used;
+      sheets[index] = preview;
     }
     self.postMessage({sheets});
   } catch (e) { self.postMessage({ error: e.message === 'limit' ? 'limit' : 'invalid' }); }
 };
+
+function readSheet(sheet, name, budget) {
+  const rows = [];
+  let used = 0;
+  let truncated = false;
+  if (sheet?.['!ref']) {
+    const range = XLSX.utils.decode_range(sheet['!fullref'] || sheet['!ref']);
+    const endR = Math.min(range.e.r, 199);
+    const endC = Math.min(range.e.c, 31);
+    truncated = range.e.r > endR || range.e.c > endC;
+    for (let r = 0; r <= endR; r++) {
+      const row = [];
+      for (let c = 0; c <= endC; c++) {
+        if (used >= budget) {
+          if (row.length) rows.push(row);
+          return {name, rows, used, truncated: true, exhausted: true};
+        }
+        const cell = sheet[XLSX.utils.encode_cell({r, c})];
+        const raw = cell ? XLSX.utils.format_cell(cell) : '';
+        const value = raw.slice(0, Math.min(2000, budget - used - 1));
+        truncated ||= raw.length > value.length;
+        used += 1 + value.length;
+        row.push(value);
+        if (value.length < Math.min(raw.length, 2000)) {
+          rows.push(row);
+          return {name, rows, used, truncated: true, exhausted: true};
+        }
+      }
+      rows.push(row);
+    }
+  }
+  return {name, rows, used, truncated, exhausted: false};
+}

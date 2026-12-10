@@ -1,7 +1,7 @@
 // Upgrade file cards produced by AgentFilePreview. Existing sibling download links remain native.
 import {agentFileName, fetchPreview} from '../utils/agent-file-preview';
 
-const selector='.agent-file-preview[data-kind="other"]';
+const selector='.agent-file-preview';
 const maxBytes=6 * 1024 ** 2;
 const labels={
   zh:['预览','加载中…','预览不可用，请下载原件。','工作表','此工作表为空','内容较多，仅显示部分内容。','没有正文','没有可见工作表'],
@@ -17,7 +17,7 @@ class OfficeCard extends HTMLElement {
   connectedCallback() {
     if(this.firstChild) return;
     const t=labels[document.documentElement.lang?.slice(0,2)] || labels.en;
-    const details=element('details'), summary=element('summary',t[0]+' · '+this.dataset.name);
+    const details=element('details'), summary=element('summary',t[0]);
     summary.style.cssText='cursor:pointer;text-decoration:underline;overflow-wrap:anywhere';
     const body=element('div');
     body.style.cssText='max-height:26rem;overflow:auto;max-width:100%;padding:.5rem';
@@ -92,7 +92,21 @@ function upgrade(card) {
   while(link && link.tagName==='SPAN' && link.getAttribute('role')==='status')link=link.previousElementSibling;
   if(!(link instanceof HTMLAnchorElement))return;
   const name=agentFileName(link.href,location.origin);
-  if(!name || !/\.(docx|xlsx)$/i.test(name))return;
+  if (!name) return;
+  const primary = link.previousElementSibling;
+  if (!link.classList.contains('there-download-icon') && link.hasAttribute('download') && primary instanceof HTMLAnchorElement && primary.href === link.href) {
+    const caption = primary.textContent.trim();
+    const label = element('span', /^(download|下载|ダウンロード)\s/i.test(caption) ? name : caption || name);
+    label.style.overflowWrap = 'anywhere';
+    primary.before(label);
+    primary.style.display = 'none';
+    const language = document.documentElement.lang.toLowerCase();
+    const action = language.startsWith('zh') ? '下载' : language.startsWith('ja') ? 'ダウンロード' : 'Download';
+    link.classList.add('there-download-icon');
+    link.setAttribute('aria-label', action + ' ' + name);
+    link.title = action + ' ' + name;
+  }
+  if(card.dataset.kind !== 'other' || !/\.(docx|xlsx)$/i.test(name))return;
   const viewer=element('there-office-preview');
   viewer.dataset.href=link.href; viewer.dataset.name=name;
   card.replaceChildren(viewer);

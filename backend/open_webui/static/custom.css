@@ -12,3 +12,22 @@ button:has(> img[data-cy="image"]) ~ button:last-child {
 	flex: none;
 	white-space: nowrap;
 }
+
+/* One download action next to the file or thumbnail. */
+.there-download-icon, button:has(> img[data-cy="image"]) ~ button:last-child {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 0;
+}
+.there-download-icon::before, button:has(> img[data-cy="image"]) ~ button:last-child::before {
+  content: "";
+  width: 20px;
+  height: 20px;
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'/%3E%3C/svg%3E") center/contain no-repeat;
+}

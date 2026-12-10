@@ -1,6 +1,56 @@
+import { responseDownloadName, safeDownloadName, fetchAttachment } from '../utils/attachment-download';
 // Upgrade file cards produced by AgentFilePreview. Existing sibling download links remain native.
 import {agentFileName, fetchPreview} from '../utils/agent-file-preview';
 
+const mismatch = 'attachment-name-mismatch';
+const wrongFile = {
+  zh:'附件名称与原件不符，已阻止下载。请让 There 重新发送附件。',
+  en:'The original filename differs. Download blocked. Ask There to resend the file.',
+  ja:'元のファイル名が異なるためダウンロードを停止しました。再送を依頼してください。'
+};
+function checkedFetch(name) {
+  return async (url, options) => {
+    const response = await fetch(url, options);
+    if (response.ok) {
+      const actual = responseDownloadName(response.headers.get('content-disposition'), '');
+      if (actual && actual.normalize() !== safeDownloadName(name).normalize()) {
+        await response.body?.cancel().catch(()=>{});
+        throw Error(mismatch);
+      }
+    }
+    return response;
+  };
+}
+function guardDownload(link, name, card) {
+  let busy = false;
+  const url = link.href;
+  link.addEventListener('click',async event=>{
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (busy || link.href!==url) return;
+    busy=true;
+    const ctl=new AbortController();
+    const timeout=setTimeout(()=>ctl.abort(),60000);
+    try {
+      const {blob,filename}=await fetchAttachment(url,location.origin,localStorage.token||'',checkedFetch(name),ctl.signal);
+      if(!link.isConnected || link.href!==url)return;
+      const a=element('a');
+      a.href=URL.createObjectURL(blob);
+      a.download=filename;
+      setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+      a.click();
+      card.querySelector('.download-error')?.remove();
+    } catch(e) {
+      const lang=document.documentElement.lang?.slice(0,2);
+      const status=card.querySelector('.download-error')||element('span');
+      status.className='download-error';
+      status.setAttribute('role','status');
+      status.textContent=e.message===mismatch ? wrongFile[lang]||wrongFile.en :
+        lang==='zh'?'下载失败，请检查登录状态或重新获取附件。':'Download failed. Check access and try again.';
+      card.append(status);
+    } finally {clearTimeout(timeout);busy=false;}
+  },true);
+}
 const selector='.agent-file-preview';
 const maxBytes=6 * 1024 ** 2;
 const labels={
@@ -39,7 +89,7 @@ class OfficeCard extends HTMLElement {
       try {
         const name=this.dataset.name, extension=name.split('.').pop().toLowerCase();
         const {blob}=await fetchPreview(this.dataset.href,location.origin,localStorage.token || '',
-          {kind:'text',name,limit:maxBytes,mime:'application/octet-stream'},fetch,controller.signal);
+          {kind:'text',name,limit:maxBytes,mime:'application/octet-stream'},checkedFetch(name),controller.signal);
         const bytes=await blob.arrayBuffer();
         if(controller.signal.aborted) return;
         const worker=new Worker(new URL(PARSER_ASSET,import.meta.url));
@@ -74,6 +124,14 @@ class OfficeCard extends HTMLElement {
               for(const value of row){const td=tr.insertCell();td.textContent=value;td.style.cssText='padding:.18rem .45rem;border:1px solid #8886;white-space:pre-wrap;overflow-wrap:anywhere'}
             }
             grid.append(sheet.rows.length ? table : element('p',t[4]));
+            if (sheet.hasFallback) {
+              const hint = {
+                zh: '部分公式显示原式，请下载后用 Excel 重算。',
+                ja: '一部は数式で表示されます。ダウンロードして Excel で再計算してください。'
+              };
+              grid.append(element('p',hint[document.documentElement.lang?.slice(0,2)] ||
+                'Some formulas are shown as written. Download and recalculate in Excel.'));
+            }
             if(sheet.truncated)grid.append(element('p',t[5]));
           }
           select.onchange=show;
@@ -88,7 +146,7 @@ class OfficeCard extends HTMLElement {
        } catch (error) {
         if (!controller.signal.aborted) {
           const lang = document.documentElement.lang?.slice(0,2);
-          body.textContent = error.message === 'Attachment unavailable, expired, or access denied'
+          body.textContent = error.message === mismatch ? (wrongFile[document.documentElement.lang?.slice(0,2)]||wrongFile.en) : error.message === 'Attachment unavailable, expired, or access denied'
             ? unavailable[lang] || unavailable.en : t[2];
         }
       }
@@ -120,6 +178,7 @@ function upgrade(card) {
     link.title = action + ' ' + name;
   }
   if(card.dataset.kind !== 'other' || !/\.(docx|xlsx)$/i.test(name))return;
+  guardDownload(link,name,card);
   const viewer=element('there-office-preview');
   viewer.dataset.href=link.href; viewer.dataset.name=name;
   card.replaceChildren(viewer);

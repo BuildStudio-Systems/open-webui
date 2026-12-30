@@ -24,7 +24,7 @@ const source = {
 	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
 	navigation_candidates: 90,
 	held: 1140,
-	reviewed_held_relations: 122,
+	reviewed_held_relations: 166,
 	executable: 0
 };
 
@@ -747,6 +747,41 @@ describe('Finance index history and automatic checks', () => {
 		matches_source: position === 0
 	}));
 	const due = 1800000600;
+
+	it.each([
+		{ added: 0, changed: 0, removed: 0 },
+		{ added: 1, changed: 2, removed: 3 }
+	])('keeps source differences separate from the latest generation', async (source_delta) => {
+		const history = rows.map((row) => ({ ...row, matches_source: false }));
+		const payload = { ...overview, index: { ...overview.index, status: 'stale', history, source_delta } };
+		setup(payload);
+		expect(await getOfficeCatalog('test-session')).toEqual(payload);
+	});
+
+	it.each([
+		{ added: -1, changed: 0, removed: 0 },
+		{ added: 0, changed: true, removed: 0 },
+		{ added: 0, changed: 0, removed: 1.5 },
+		{ added: 89, changed: 2, removed: 0 },
+		{ added: 0, changed: 0, removed: 9999 },
+		{ added: 90, changed: 0, removed: 0 },
+		{ added: 0, changed: 0, removed: 0, message: 'unverified' },
+		{ added: 0, changed: 0 },
+		null
+	])('rejects malformed or impossible pending counts', async (source_delta) => {
+		const history = rows.map((row) => ({ ...row, matches_source: false }));
+		setup({ ...overview, index: { ...overview.index, status: 'stale', history, source_delta } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each(['damaged', 'source_unavailable', 'failed', 'ready', 'empty', 'stale'])(
+		'rejects pending changes inconsistent with %s status or a matching head',
+		async (status) => {
+			const source_delta = { added: 1, changed: 0, removed: 0 };
+			setup({ ...overview, index: { ...overview.index, status, history: rows, source_delta } });
+			await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+		}
+	);
 
 	it.each([
 		{ automation: 'off', next_check: null },

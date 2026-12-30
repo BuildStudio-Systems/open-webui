@@ -3485,6 +3485,8 @@
   "Index generation": "インデックス世代",
   "Last updated": "最終更新",
   "Changes since generation {{generation}}": "第 {{generation}} 世代からの変更",
+  "Changes on next sync": "次回の同期で反映される変更",
+  "Only the source version differs": "ソースのバージョンのみが異なります",
   "Added": "追加",
   "Changed": "変更",
   "Removed": "削除",

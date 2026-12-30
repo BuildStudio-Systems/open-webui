@@ -1,5 +1,6 @@
 """Offline PostgreSQL catalog verification. Never called by a Web request or scheduler."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -89,6 +90,27 @@ async def _scope(db):
     return tuple(values)
 
 
+async def _relations(db):
+    """All six catalog relations must resolve to the intended durable tables."""
+    names = sorted(t.name for t in (
+        index.head, index.editions, index.documents, audit, ThereOperation.__table__, AccessGrant.__table__
+    ))
+    rows = (await db.execute(sa.text("""
+        SELECT c.relname, c.oid, c.relfilenode
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = pg_catalog.current_schema() AND c.relname = ANY(CAST(:names AS text[]))
+           AND c.relkind = 'r' AND c.relpersistence = 'p'
+           AND pg_catalog.pg_table_is_visible(c.oid)
+           AND NOT pg_catalog.row_security_active(c.oid)
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)
+    """), {'names': names})).all()
+    if sorted(row[0] for row in rows) != names:
+        raise index.SourceFailure('unverified_catalog_tables')
+    # Local comparison only. Physical relation identities must not appear in the receipt.
+    return tuple(sorted(map(tuple, rows)))
+
+
 def _include(stream, kind, row):
     stream.update(_encode([kind, list(row)]))
     stream.update(b'\n')
@@ -164,8 +186,8 @@ async def _checkpoint(db, window, *, restored):
         if await cluster_id(db) != (window.target_cluster if restored else window.source_cluster):
             raise index.SourceFailure('wrong_recovery_cluster')
         # The two clusters must also agree on the logical database and schema.
-        scope = await _scope(db)
-        _include(stream, 'scope', scope)
+        scope = (await _scope(db), await _relations(db))
+        _include(stream, 'scope', scope[0])
         if restored:
             await _require_ungranted(db)
         rows = (await db.execute(sa.select(index.head).order_by(index.head.c.system).limit(6))).all()
@@ -212,7 +234,24 @@ async def checkpoint(db, window):
     return payload
 
 
-async def verify_copy(db, payload, signature, *, window, expected_sha256):
+async def _confirm_custody(confirm, window, expected_sha256, started):
+    """The independent custodian must still hold the exact approved copy and isolation lease."""
+    _authorize(window)
+    if not callable(confirm):
+        raise index.SourceFailure('missing_recovery_custody')
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2
+    try:
+        async with asyncio.timeout_at(deadline):
+            confirmed = await confirm(window, expected_sha256)
+    except Exception:
+        raise index.SourceFailure('unavailable_recovery_custody') from None
+    _authorize(window)
+    if confirmed is not True or loop.time() >= deadline or time.time() < started:
+        raise index.SourceFailure('unconfirmed_recovery_custody')
+
+
+async def verify_copy(db, payload, signature, *, window, expected_sha256, confirm_custody=None):
     """Reopen an isolated copy. The owner supplies the current window and digest out of band.
 
     Never parse supplied JSON or trust embedded identities. Exact canonical bytes also
@@ -233,17 +272,20 @@ async def verify_copy(db, payload, signature, *, window, expected_sha256):
         Ed25519PublicKey.from_public_bytes(window.public_key).verify(signature, payload)
     except (ValueError, InvalidSignature):
         raise index.SourceFailure('invalid_recovery_signature') from None
+    started = time.time()
+    await _confirm_custody(confirm_custody, window, expected_sha256, started)
     scope, actual = await _checkpoint(db, window, restored=True)
     if actual != payload:
         raise index.SourceFailure('catalog_copy_mismatch')
     # The previous snapshot cannot see a grant added while scanning documents.
     # Use a fresh transaction and repeat the target check after pool checkout.
+    await _confirm_custody(confirm_custody, window, expected_sha256, started)
     async with db.begin():
         await db.execute(sa.text('SET TRANSACTION READ ONLY'))
         if await cluster_id(db) != window.target_cluster:
             raise index.SourceFailure('wrong_recovery_cluster')
-        if await _scope(db) != scope:
+        if (await _scope(db), await _relations(db)) != scope:
             raise index.SourceFailure('recovery_scope_changed')
         await _require_ungranted(db)
-    _authorize(window)
+    await _confirm_custody(confirm_custody, window, expected_sha256, started)
     return True

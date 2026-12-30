@@ -3497,6 +3497,8 @@
   "Index generation": "Index generation",
   "Last updated": "Last updated",
   "Changes since generation {{generation}}": "Changes since generation {{generation}}",
+  "Changes on next sync": "Changes on next sync",
+  "Only the source version differs": "Only the source version differs",
   "Added": "Added",
   "Changed": "Changed",
   "Removed": "Removed",

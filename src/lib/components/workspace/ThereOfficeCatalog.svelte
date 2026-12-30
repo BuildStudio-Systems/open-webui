@@ -338,6 +338,24 @@
 	});
 </script>
 
+{#snippet syncChanges(item: OfficeCatalog['index'], system: string)}
+	{#if item.source_delta && item.status !== 'ready'}
+		{@const changes = item.source_delta}
+		<div class="space-y-1 break-words" data-office-source-delta={system}>
+			<p class={secondary}>{$i18n.t('Changes on next sync')}</p>
+			{#if changes.added || changes.changed || changes.removed}
+				<p class="flex flex-wrap gap-x-4 tabular-nums">
+					<span>{$i18n.t('Added')} {number.format(changes.added)}</span>
+					<span>{$i18n.t('Changed')} {number.format(changes.changed)}</span>
+					<span>{$i18n.t('Removed')} {number.format(changes.removed)}</span>
+				</p>
+			{:else}
+				<p>{$i18n.t('Only the source version differs')}</p>
+			{/if}
+		</div>
+	{/if}
+{/snippet}
+
 <section class="min-w-0 space-y-4 text-sm" aria-busy={busy}>
 	<header class="flex flex-wrap items-center justify-between gap-2">
 		<h2 class="text-lg font-semibold">{$i18n.t('Business catalog')}</h2>
@@ -603,6 +621,7 @@
 					</div>
 				{/if}
 			</dl>
+			{@render syncChanges(index, 'finance')}
 			{#if index.history}
 				<details data-office-history bind:open={showHistory} class="min-w-0 break-words">
 					<summary class="cursor-pointer select-none py-1 font-medium">
@@ -908,6 +927,7 @@
 											>
 										{/if}
 									</div>
+									{@render syncChanges(portfolio, row.system)}
 									{#if portfolio.history?.length}
 										<ol class="divide-y divide-gray-100 dark:divide-gray-800">
 											{#each portfolio.history as item (item.generation)}

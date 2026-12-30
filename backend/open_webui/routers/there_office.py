@@ -197,7 +197,7 @@ async def read_binding(binding, request, user):
         reject(503)
 
 
-async def employee_context(request, user):
+def employee_providers(request):
     binding = getattr(request.app.state, 'office_binding', None)
     source = getattr(request.app.state, 'office_source', None)
     release_owner = getattr(request.app.state, 'office_attest', None)
@@ -205,16 +205,6 @@ async def employee_context(request, user):
     if not callable(binding):
         reject(404)
     if getattr(source, 'linked_provider', binding) is not binding:
-        reject(403)
-    async with get_async_db() as db:
-        await employee_access(request, user, db)
-    from integrations.finance.office_locator.web_binding import BoundNavigation, FinanceBindingProvider
-
-    if type(binding) is not FinanceBindingProvider:
-        reject(403)
-    try:
-        native = BoundNavigation(await read_binding(binding, request, user), user.id, user.role)
-    except ValueError:
         reject(403)
 
     def require_providers():
@@ -229,6 +219,22 @@ async def employee_context(request, user):
         ):
             reject(503)
 
+    return binding, require_providers
+
+
+async def employee_context(request, user):
+    binding, require_providers = employee_providers(request)
+    async with get_async_db() as db:
+        await employee_access(request, user, db)
+    from integrations.finance.office_locator.web_binding import BoundNavigation, FinanceBindingProvider
+
+    if type(binding) is not FinanceBindingProvider:
+        reject(403)
+    require_providers()
+    try:
+        native = BoundNavigation(await read_binding(binding, request, user), user.id, user.role)
+    except ValueError:
+        reject(403)
     require_providers()
 
     async def revalidate(db):
@@ -347,6 +353,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
         async with get_async_db() as db:
             initial = await authorized(request, user, db)
             source = request.app.state.office_source
+            owner = getattr(request.app.state, 'office_attest', None)
             offline = False
             recheck_deployment = finalize = None
             try:
@@ -359,8 +366,6 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             check_ops = None
             if office_status.GRANT in initial:
                 check_ops = await office_status.prepare(request, user)
-            rollback_eligible, details = await index.describe(db, edition, offline=offline)
-            reviewed = await office_portfolio.prepare(db, source) if extra in initial else []
             rights = initial & await authorized(request, user, db, lock=True)
             now = int(time.time())
             automatic = await automation_grants(request, db)
@@ -372,15 +377,30 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             rechecked = await check_ops() if audit_ops else None
             if recheck_deployment:
                 await asyncio.to_thread(recheck_deployment)
-            # The audit commit released our grant locks. Repeat every check,
-            # including when the optional operations adapter is absent.
+            # The audit commit releases every row lock. Only observe index
+            # generations in the delivery transaction (heads before grants).
+            # A concurrent restore may have removed links or paused a worker.
+            if source is not getattr(request.app.state, 'office_source', None):
+                reject(403)
+            rollback_eligible, details = await index.describe(db, edition, offline=offline)
+            reviewed = await office_portfolio.prepare(db, source) if extra in rights else []
             rights &= await authorized(request, user, db, lock=True)
             automatic &= await automation_grants(request, db)
+            now = int(time.time())
             if source is not getattr(request.app.state, 'office_source', None):
                 reject(403)
             index.schedule(details, ('finance.sync', 'write') in automatic, now)
             if finalize:
                 finalize()
+            if (
+                projection.get('source_deployment_status') == 'source_version_confirmed'
+                and (
+                    getattr(request.app.state, 'office_attest', None) is not owner
+                    or getattr(source, 'release_owner', owner) is not owner
+                )
+            ):
+                projection.update(source_deployment_status='unavailable', source_verified_at=None)
+                projection.pop('source_valid_for_ms', None)
             check_deadline(request)
             project_optional(projection, rights, reviewed, rechecked, automatic, now)
             permissions = {
@@ -516,6 +536,45 @@ async def synchronize(app, source):
             await asyncio.sleep(30)
 
 
+def register_catalog(app, root):
+    from integrations.finance.office_locator.linked_session import LinkedSessions
+    from integrations.knowledge_catalog.source import FinanceSource
+
+    owner = getattr(app.state, 'office_attest', None)
+
+    def attest():
+        if owner is not getattr(app.state, 'office_attest', None):
+            return None
+        evidence = owner()
+        return evidence if owner is getattr(app.state, 'office_attest', None) else None
+
+    source = FinanceSource(root, attest=attest if callable(owner) else None)
+    source.release_owner = owner
+    app.state.office_source = source
+    directory = getattr(app.state, 'office_directory', None)
+    managed = None
+
+    def registered():
+        return (
+            getattr(app.state, 'office_directory', None) is directory
+            and getattr(app.state, 'office_binding', None) is managed
+            and getattr(app.state, 'office_source', None) is source
+            and getattr(app.state, 'office_attest', None) is owner
+        )
+
+    if directory is not None:
+        if type(directory) is not LinkedSessions or getattr(app.state, 'office_binding', None) is not None:
+            # An ambiguous employee locator must not disable the rest of Web.
+            log.warning('Office locator disabled due to conflicting directory registration')
+        elif callable(owner):
+            managed = directory.provider(registered)
+            app.state.office_binding = managed
+    # Freeze the absence of a directory too. Late registration cannot
+    # substitute a request-only resolver for the two owner checks.
+    source.linked_provider = managed
+    return managed
+
+
 @asynccontextmanager
 async def catalog_lifespan(app):
     root = os.environ.get('THERE_OFFICE_CATALOG_ROOT')
@@ -524,39 +583,7 @@ async def catalog_lifespan(app):
     app.state.office_source = None
     app.state.office_automatic = False
     if root:
-        from integrations.finance.office_locator.linked_session import LinkedSessions
-        from integrations.knowledge_catalog.source import FinanceSource
-
-        owner = getattr(app.state, 'office_attest', None)
-
-        def attest():
-            if owner is not getattr(app.state, 'office_attest', None):
-                return None
-            evidence = owner()
-            return evidence if owner is getattr(app.state, 'office_attest', None) else None
-
-        app.state.office_source = FinanceSource(root, attest=attest if callable(owner) else None)
-        directory = getattr(app.state, 'office_directory', None)
-        if directory is not None:
-            source = app.state.office_source
-
-            def registered():
-                return (
-                    getattr(app.state, 'office_directory', None) is directory
-                    and getattr(app.state, 'office_binding', None) is managed
-                    and getattr(app.state, 'office_source', None) is source
-                    and getattr(app.state, 'office_attest', None) is owner
-                )
-
-            if type(directory) is not LinkedSessions or getattr(app.state, 'office_binding', None) is not None:
-                # An ambiguous employee locator must not disable the rest of Web.
-                log.warning('Office locator disabled due to conflicting directory registration')
-            elif callable(owner):
-                managed = directory.provider(registered)
-                app.state.office_binding = managed
-        # Freeze the absence of a directory too. Late registration cannot
-        # substitute a request-only resolver for the two owner checks.
-        app.state.office_source.linked_provider = managed
+        managed = register_catalog(app, root)
         if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
             app.state.office_automatic = True
             task = asyncio.create_task(synchronize(app, app.state.office_source))

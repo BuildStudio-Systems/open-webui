@@ -245,7 +245,14 @@ async def describe(db, source, *, offline=False):
             # Reject a damaged target before offering it. The write path still
             # verifies the entire previous manifest under locks at commit time.
             rollback_eligible = False
+    # Compare the checked source to the active edition, independently of
+    # the historical change that last produced this generation.
+    pending = {}
+    if not offline and status in ('ready', 'stale', 'empty'):
+        manifest = _source_manifest(source.system, source)
+        pending['source_delta'] = difference(version.manifest if version else {}, manifest)
     return rollback_eligible, {
+        **pending,
         'status': 'source_unavailable' if offline else status,
         'generation': current.generation,
         'previous_generation': current.generation - 1 if current.generation > 1 else None,

@@ -379,6 +379,7 @@ export type OfficeCatalog = {
 		failures?: number;
 		paused?: boolean;
 		history?: OfficeIndexGeneration[];
+		source_delta?: { added: number; changed: number; removed: number };
 	};
 	permissions: { sync: boolean; rollback: boolean };
 	access?: OfficeAccess;
@@ -508,7 +509,27 @@ const validHistory = ({ generation, history }: OfficeCatalog['index']) =>
 				Object.keys(row).length === 7
 		));
 
-const validIndex = (index: OfficeCatalog['index']) =>
+function validSourceDelta(index: OfficeCatalog['index'], sourceCount: number) {
+	const delta = index.source_delta;
+	if (delta === undefined) return true;
+	if (
+		!delta ||
+		Object.keys(delta).length !== 3 ||
+		![delta.added, delta.changed, delta.removed].every(isCount) ||
+		delta.added + delta.changed > sourceCount ||
+		delta.removed + sourceCount - delta.added > 10000
+	) return false;
+	if (index.status === 'empty') {
+		return index.generation === 0 && delta.added === sourceCount && !delta.removed && !delta.changed;
+	}
+	if (!index.generation || delta.removed + sourceCount <= delta.added) return false;
+	if (index.status === 'ready') {
+		return !delta.added && !delta.changed && !delta.removed && index.history?.[0]?.matches_source === true;
+	}
+	return index.status === 'stale' && index.history?.[0]?.matches_source === false;
+}
+
+const validIndex = (index: OfficeCatalog['index'], sourceCount: number) =>
 	isCount(index?.generation) &&
 	indexStatuses.includes(index.status) &&
 	(index.paused === undefined || typeof index.paused === 'boolean') &&
@@ -516,6 +537,7 @@ const validIndex = (index: OfficeCatalog['index']) =>
 	validTime(index.retry_at ?? null) &&
 	validAutomation(index) &&
 	validHistory(index) &&
+	validSourceDelta(index, sourceCount) &&
 	(index.previous_generation === null ||
 		(index.generation >= 2 && index.previous_generation === index.generation - 1)) &&
 	[index.added, index.changed, index.removed, index.failures ?? 0].every(isCount);
@@ -601,7 +623,7 @@ function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) 
 	if (
 		portfolio !== true ||
 		!index ||
-		!validIndex(index) ||
+		!validIndex(index, row.published_records) ||
 		index.history?.some((entry) => !officeReviewDate(entry.version)) ||
 		typeof permissions?.sync !== 'boolean' ||
 		typeof permissions.rollback !== 'boolean' ||
@@ -774,7 +796,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validValidation(result.validation, result.source_catalog.version) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
-		!validIndex(result.index) ||
+		!validIndex(result.index, result.source_catalog.navigation_candidates) ||
 		typeof result.permissions?.sync !== 'boolean' ||
 		typeof result.permissions?.rollback !== 'boolean' ||
 		!validOfficeAccess(result)

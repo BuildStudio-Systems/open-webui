@@ -3509,6 +3509,8 @@
   "Index generation": "索引代次",
   "Last updated": "最近更新",
   "Changes since generation {{generation}}": "相对第 {{generation}} 代的变更",
+  "Changes on next sync": "下次同步预计变更",
+  "Only the source version differs": "仅来源版本不同，条目内容一致",
   "Added": "新增",
   "Changed": "修改",
   "Removed": "移除",

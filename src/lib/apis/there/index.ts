@@ -264,8 +264,10 @@ export type OfficeCatalogInventory = {
 	executable: number;
 };
 
+const portfolioSystems = ['share', 'order', 'slot', 'web'] as const;
+export type OfficePortfolioSystem = (typeof portfolioSystems)[number];
 export type OfficeReviewedSystem = {
-	system: 'share' | 'order' | 'slot' | 'web';
+	system: OfficePortfolioSystem;
 	source_status: 'published_source' | 'pending_review' | 'unverified';
 	release: string | null;
 	observed_date: string | null;
@@ -275,6 +277,8 @@ export type OfficeReviewedSystem = {
 	locatable: false;
 	viewable: false;
 	executable: false;
+	index?: OfficeCatalog['index'];
+	permissions?: OfficeCatalog['permissions'];
 };
 
 const indexStatuses = [
@@ -416,7 +420,7 @@ const validValidation = (result: OfficeCatalog['validation'], version: string) =
 		Object.keys(result).length === 9);
 
 const validReview = (row: OfficeReviewedSystem) =>
-	['share', 'order', 'slot', 'web'].includes(row?.system) &&
+	portfolioSystems.includes(row?.system) &&
 	['published_source', 'pending_review', 'unverified'].includes(row.source_status) &&
 	row.version_difference === 'unverified' &&
 	row.locatable === false &&
@@ -502,6 +506,65 @@ const validHistory = ({ generation, history }: OfficeCatalog['index']) =>
 				typeof row.matches_source === 'boolean' &&
 				Object.keys(row).length === 7
 		));
+
+const validIndex = (index: OfficeCatalog['index']) =>
+	isCount(index?.generation) &&
+	indexStatuses.includes(index.status) &&
+	(index.paused === undefined || typeof index.paused === 'boolean') &&
+	validTime(index.updated_at) &&
+	validTime(index.retry_at ?? null) &&
+	validAutomation(index) &&
+	validHistory(index) &&
+	(index.previous_generation === null ||
+		(index.generation >= 2 && index.previous_generation === index.generation - 1)) &&
+	[index.added, index.changed, index.removed, index.failures ?? 0].every(isCount);
+
+export function officeReviewDate(version: string) {
+	if (!/^[1-9][0-9]{7}$/.test(version)) return null;
+	const day = [version.slice(0, 4), version.slice(4, 6), version.slice(6)].join('-');
+	const instant = Date.parse(day);
+	return Number.isFinite(instant) && new Date(instant).toISOString().startsWith(day) ? day : null;
+}
+
+export function hasOfficeReviewSource(row: OfficeReviewedSystem) {
+	return (
+		row.source_status === 'published_source' &&
+		row.release !== null &&
+		row.observed_date !== null &&
+		officeReviewDate(row.observed_date.replaceAll('-', '')) === row.observed_date &&
+		row.index?.status !== 'source_unavailable'
+	);
+}
+
+// A historical summary can be displayed without any permission to maintain its index.
+// Drop incomplete or malformed index pairs locally. Do not borrow Finance's grants.
+function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) {
+	const { index, permissions } = row;
+	if (index === undefined && permissions === undefined) return;
+	if (
+		portfolio !== true ||
+		!index ||
+		!validIndex(index) ||
+		index.history?.some((entry) => !officeReviewDate(entry.version)) ||
+		typeof permissions?.sync !== 'boolean' ||
+		typeof permissions.rollback !== 'boolean' ||
+		Object.keys(permissions).length !== 2
+	) {
+		delete row.index;
+		delete row.permissions;
+		return;
+	}
+	const available = hasOfficeReviewSource(row);
+	row.permissions = {
+		sync: available && permissions.sync,
+		rollback:
+			available &&
+			permissions.rollback &&
+			index.status !== 'damaged' &&
+			index.status !== 'empty' &&
+			index.previous_generation !== null
+	};
+}
 
 const validInventory = (row: OfficeCatalogInventory) =>
 	typeof row?.version === 'string' &&
@@ -613,22 +676,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validValidation(result.validation, result.source_catalog.version) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
-		!isCount(result.index?.generation) ||
-		!indexStatuses.includes(result.index.status) ||
-		(result.index.paused !== undefined && typeof result.index.paused !== 'boolean') ||
-		!validTime(result.index.updated_at) ||
-		!validTime(result.index.retry_at ?? null) ||
-		!validAutomation(result.index) ||
-		!validHistory(result.index) ||
-		(result.index.previous_generation !== null &&
-			(result.index.generation < 2 ||
-				result.index.previous_generation !== result.index.generation - 1)) ||
-		![
-			result.index.added,
-			result.index.changed,
-			result.index.removed,
-			result.index.failures ?? 0
-		].every(isCount) ||
+		!validIndex(result.index) ||
 		typeof result.permissions?.sync !== 'boolean' ||
 		typeof result.permissions?.rollback !== 'boolean' ||
 		!validOfficeAccess(result)
@@ -641,6 +689,9 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	) {
 		delete result.operations;
 	}
+	for (const row of result.reviewed_systems ?? []) {
+		restrictPortfolioIndex(row, result.access?.portfolio);
+	}
 	return result;
 };
 
@@ -652,12 +703,20 @@ export const updateOfficeCatalog = async (
 	action: 'sync' | 'rollback',
 	generation: number,
 	key: string,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	system?: OfficePortfolioSystem
 ): Promise<OfficeUpdateReceipt> => {
+	if (
+		(system !== undefined && !portfolioSystems.includes(system)) ||
+		(action !== 'sync' && action !== 'rollback')
+	) {
+		throw new ThereRequestError(403, 'Catalog unavailable');
+	}
 	if (!isCount(generation) || (action === 'rollback' && generation < 2)) {
 		throw new ThereRequestError(409, 'Invalid generation');
 	}
-	const result = await request<OfficeUpdateReceipt>(token, `/office/catalog/${action}`, {
+	const target = system ? `${system}/${action}` : action;
+	const result = await request<OfficeUpdateReceipt>(token, `/office/catalog/${target}`, {
 		method: 'POST',
 		redirect: 'error',
 		headers: intentHeaders(key),

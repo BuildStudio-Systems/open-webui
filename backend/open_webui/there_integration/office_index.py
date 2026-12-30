@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import re
@@ -66,10 +67,24 @@ def difference(before, after):
     }
 
 
+def _reviewed_date(value):
+    if type(value) is not str or not re.fullmatch(r'[1-9][0-9]{7}', value):
+        return False
+    try:
+        dt.date(int(value[:4]), int(value[4:6]), int(value[6:]))
+        return True
+    except ValueError:
+        return False
+
+
 def _valid_source_ids(row):
+    historical = row.system in ('order', 'share', 'slot', 'web')
+    if not historical and row.system != 'finance':
+        return False
     return (
-        type(row.version) is str and re.fullmatch(r'[0-9]{1,12}', row.version)
-        and type(row.revision) is str and re.fullmatch(r'[a-f0-9]{40}', row.revision)
+        type(row.version) is str
+        and (_reviewed_date(row.version) if historical else re.fullmatch(r'[0-9]{1,12}', row.version))
+        and type(row.revision) is str and re.fullmatch(r'[a-f0-9]{64}' if historical else r'[a-f0-9]{40}', row.revision)
         and type(row.registry) is str and re.fullmatch(r'[a-f0-9]{64}', row.registry)
     )
 
@@ -162,7 +177,10 @@ async def recent(db, system, generation):
 
 
 def same_release(row, source):
-    return (row.version, row.revision, row.registry) == (source.version, source.revision, source.registry)
+    return (
+        (row.system, row.revision, row.registry) == (source.system, source.revision, source.registry)
+        and (source.system != 'finance' or row.version == source.version)
+    )
 
 
 async def describe(db, source, *, offline=False):
@@ -179,7 +197,10 @@ async def describe(db, source, *, offline=False):
             await verify_documents(db, version)
         except SourceFailure:
             status = 'damaged'
-    rollback_eligible = not offline and len(versions) > 1 and same_release(versions[1], source)
+    rollback_eligible = (
+        not offline and len(versions) > 1 and same_release(versions[1], source)
+        and (source.system == 'finance' or same_release(versions[0], source))
+    )
     if rollback_eligible:
         try:
             await verify_documents(db, versions[1])
@@ -290,6 +311,10 @@ async def _prepare(db, system, source, current, rollback):
             raise Conflict()
         manifest = previous.manifest
         digest = previous.digest
+        if system != 'finance':
+            if not same_release(recent_versions[0], source):
+                raise Conflict()
+            await verify_documents(db, recent_versions[0], lock=True)
         await verify_documents(db, previous, lock=True)
     else:
         manifest = await _ingest(db, system, source)
@@ -304,7 +329,7 @@ async def _prepare(db, system, source, current, rollback):
         sa.insert(editions).values(
             system=system,
             generation=generation,
-            version=source.version,
+            version=previous.version if rollback else source.version,
             revision=source.revision,
             registry=source.registry,
             digest=digest,

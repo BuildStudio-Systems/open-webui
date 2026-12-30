@@ -15,7 +15,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.access_grants import AccessGrant
 from open_webui.models.there import ThereOperation
 from open_webui.there_integration import office_index as index
-from open_webui.there_integration import office_navigation, office_status
+from open_webui.there_integration import office_navigation, office_portfolio, office_status
 from open_webui.utils.auth import get_verified_user, get_verified_user_by_token
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -69,7 +69,7 @@ async def grants(db, subject, *, lock=False):
         AccessGrant.principal_id == subject,
         AccessGrant.resource_id.in_([
             'finance.inventory', 'finance.sync', 'finance.rollback', 'portfolio.inventory', 'finance.locate',
-            office_status.GRANT[0],
+            office_status.GRANT[0], *office_portfolio.RESOURCES,
         ]),
     )
     if lock:
@@ -114,14 +114,16 @@ async def current_user(request, user):
             reject(403)
 
 
-async def authorized(request, user, db, action=None, *, lock=False):
+async def authorized(request, user, db, action=None, *, lock=False, system=SYSTEM):
     if user.role != 'admin':
         reject(403)
     await current_user(request, user)
     rights = await grants(db, user.id, lock=lock)
     if ('finance.inventory', 'read') not in rights:
         reject(403)
-    if action and ('finance.' + action, 'write') not in rights:
+    if system != SYSTEM and (system not in office_portfolio.SYSTEMS or office_portfolio.INVENTORY not in rights):
+        reject(403)
+    if action and update_right(system, action) not in rights:
         reject(403)
     return rights
 
@@ -144,6 +146,7 @@ async def read_binding(binding, request, user):
 
 async def employee_context(request, user):
     binding = getattr(request.app.state, 'office_binding', None)
+    source = getattr(request.app.state, 'office_source', None)
     if not callable(binding):
         reject(404)
     async with get_async_db() as db:
@@ -157,17 +160,27 @@ async def employee_context(request, user):
     except ValueError:
         reject(403)
 
+    def require_providers():
+        if (
+            source is None or source is not getattr(request.app.state, 'office_source', None)
+            or binding is not getattr(request.app.state, 'office_binding', None)
+        ):
+            reject(403)
+
+    require_providers()
+
     async def revalidate(db):
         await employee_access(request, user, db, lock=True)
-        if binding is not getattr(request.app.state, 'office_binding', None):
-            reject(403)
+        require_providers()
         if not native.refresh(await read_binding(binding, request, user)):
             reject(403)
+        require_providers()
 
     async def finalize():
         # A local logout or a provider replacement may occur during Finance I/O.
         await current_user(request, user)
-        if binding is not getattr(request.app.state, 'office_binding', None) or not native.valid():
+        require_providers()
+        if not native.valid():
             reject(403)
 
     return native, revalidate, finalize
@@ -185,8 +198,8 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
             async with get_async_db() as db:
                 await office_navigation.active(db, edition, lock=True)
                 await revalidate(db)
-            final = await asyncio.to_thread(source.deployment_deadline, edition)
-            await finalize()
+                final = await asyncio.to_thread(source.deployment_deadline, edition)
+                await finalize()
             if time.time() >= min(deadline, final):
                 reject(503)
             return {'available': True}
@@ -230,16 +243,34 @@ def record_read(db, subject, resource, action, now):
     )
 
 
-def project_optional(projection, rights, reviewed, rechecked):
+def update_right(system, action):
+    if system == SYSTEM:
+        return ('finance.' + action, 'write')
+    return office_portfolio.right(system, action)
+
+
+async def load_edition(source, system):
+    if system == SYSTEM:
+        return await asyncio.to_thread(source.load)
+    return await asyncio.to_thread(office_portfolio.load, system)
+
+
+def project_optional(projection, rights, reviewed, rechecked, automatic, now):
     # A cached inventory must never provide either optional projection.
     projection.pop('reviewed_systems', None)
     projection.pop('operations', None)
-    if ('portfolio.inventory', 'read') in rights and reviewed:
-        projection['reviewed_systems'] = reviewed
+    if office_portfolio.INVENTORY in rights and reviewed:
+        projection['reviewed_systems'] = office_portfolio.project(reviewed, rights, automatic, now)
     if office_status.GRANT in rights and rechecked:
         summary = office_status.project(rechecked)
         if summary:
             projection['operations'] = summary
+
+
+async def automation_grants(request, db):
+    if getattr(request.app.state, 'office_automatic', False) is True:
+        return await grants(db, AUTOMATIC, lock=True)
+    return set()
 
 
 @router.get('/catalog')
@@ -256,36 +287,31 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             except (OSError, ValueError):
                 edition, projection = source.last_inventory()
                 offline = True
-            extra = ('portfolio.inventory', 'read')
-            reviewed = []
-            if extra in initial:
-                try:
-                    reviewed = await asyncio.to_thread(source.reviewed_systems)
-                except (OSError, ValueError):
-                    reviewed = []
+            extra = office_portfolio.INVENTORY
             check_ops = None
             if office_status.GRANT in initial:
                 check_ops = await office_status.prepare(request, user)
             rollback_eligible, details = await index.describe(db, edition, offline=offline)
+            reviewed = await office_portfolio.prepare(db, source) if extra in initial else []
             rights = initial & await authorized(request, user, db, lock=True)
             now = int(time.time())
-            enabled = (
-                getattr(request.app.state, 'office_automatic', False) is True
-                and ('finance.sync', 'write') in await grants(db, AUTOMATIC, lock=True)
-            )
-            index.schedule(details, enabled, now)
+            automatic = await automation_grants(request, db)
             audit_ops = check_ops and office_status.GRANT in rights
             if audit_ops:
                 record_read(db, user.id, office_status.GRANT[0], 'office.operations.status.read', now)
             record_read(db, user.id, SYSTEM, 'office.catalog.read', now)
             await db.commit()
-            rechecked = None
-            if audit_ops:
-                rechecked = await check_ops()
-                rights &= await authorized(request, user, db, lock=True)
+            rechecked = await check_ops() if audit_ops else None
+            # The audit commit released our grant locks. Repeat every check,
+            # including when the optional operations adapter is absent.
+            rights &= await authorized(request, user, db, lock=True)
+            automatic &= await automation_grants(request, db)
+            if source is not getattr(request.app.state, 'office_source', None):
+                reject(403)
+            index.schedule(details, ('finance.sync', 'write') in automatic, now)
             if finalize:
                 finalize()
-            project_optional(projection, rights, reviewed, rechecked)
+            project_optional(projection, rights, reviewed, rechecked, automatic, now)
             permissions = {
                 'sync': ('finance.sync', 'write') in rights,
                 'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
@@ -306,24 +332,26 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
         reject(503)
 
 
-async def change(request, user, form, request_id, action):
+async def change(request, user, form, request_id, action, system=SYSTEM):
     try:
         async with get_async_db() as db:
-            await authorized(request, user, db, action)
+            await authorized(request, user, db, action, system=system)
             source = request.app.state.office_source
 
             async def check():
-                await authorized(request, user, db, action, lock=True)
+                await authorized(request, user, db, action, lock=True, system=system)
+                if source is not getattr(request.app.state, 'office_source', None):
+                    reject(403)
 
             result = await index.change(
                 db,
-                system=SYSTEM,
+                system=system,
                 action=action,
                 expected=form.expected_generation,
                 request_id=str(request_id),
                 actor=user.id,
                 check=check,
-                load=lambda: asyncio.to_thread(source.load),
+                load=lambda: load_edition(source, system),
             )
             return {'status': result}
     except index.Conflict:
@@ -346,39 +374,75 @@ async def rollback(
     return await change(request, user, form, idempotency_key, 'rollback')
 
 
-async def tick(source):
+@router.post('/catalog/{system}/{action}')
+async def historical_change(
+    request: Request, system: str, action: str, form: ChangeForm,
+    idempotency_key: UUID = Header(), user=Depends(get_verified_user),
+):
+    if system not in office_portfolio.SYSTEMS or action not in ('sync', 'rollback'):
+        reject(404)
+    return await change(request, user, form, idempotency_key, action, system)
+
+
+def worker_current(app, source):
+    return (
+        app is None or (
+            getattr(app.state, 'office_automatic', False) is True
+            and source is not None and getattr(app.state, 'office_source', None) is source
+        )
+    )
+
+
+async def tick(source, system=SYSTEM, *, app=None):
+    if not worker_current(app, source):
+        raise index.NotDue()
+    if system != SYSTEM and system not in office_portfolio.SYSTEMS:
+        raise index.NotDue()
     async with get_async_db() as db:
 
         async def check():
-            if ('finance.sync', 'write') not in await grants(db, AUTOMATIC, lock=True):
+            if update_right(system, 'sync') not in await grants(db, AUTOMATIC, lock=True):
+                raise index.NotDue()
+            if not worker_current(app, source):
                 raise index.NotDue()
 
-        current = await index.state(db, SYSTEM)
+        current = await index.state(db, system)
         if current.paused or current.next_check > time.time():
             return
-        await check()
+        # Lock the head before any grant during the transaction. The first
+        # permission check is optimistic and must be repeated before commit.
+        if update_right(system, 'sync') not in await grants(db, AUTOMATIC):
+            raise index.NotDue()
         return await index.change(
             db,
-            system=SYSTEM,
+            system=system,
             action='sync',
             expected=current.generation,
             automatic=True,
             request_id=str(uuid4()),
             actor=AUTOMATIC,
             check=check,
-            load=lambda: asyncio.to_thread(source.load),
+            load=lambda: load_edition(source, system),
         )
 
 
-async def synchronize(source):
-    while True:
+async def check_due(source, *, app=None):
+    for system in (SYSTEM, *office_portfolio.SYSTEMS):
+        if not worker_current(app, source):
+            break
         try:
-            await tick(source)
+            await tick(source, system, app=app)
         except index.NotDue:
             pass
         except Exception:
             log.warning('Office catalog sync deferred')
-        await asyncio.sleep(30)
+
+
+async def synchronize(app, source):
+    while worker_current(app, source):
+        await check_due(source, app=app)
+        if worker_current(app, source):
+            await asyncio.sleep(30)
 
 
 @asynccontextmanager
@@ -393,14 +457,15 @@ async def catalog_lifespan(app):
         app.state.office_source = FinanceSource(root, attest=getattr(app.state, 'office_attest', None))
         if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
             app.state.office_automatic = True
-            task = asyncio.create_task(synchronize(app.state.office_source))
+            task = asyncio.create_task(synchronize(app, app.state.office_source))
 
             def stopped(_task):
                 app.state.office_automatic = False
 
             task.add_done_callback(stopped)
     try:
-        yield
+        async with office_status.maintenance(app):
+            yield
     finally:
         if task:
             task.cancel()

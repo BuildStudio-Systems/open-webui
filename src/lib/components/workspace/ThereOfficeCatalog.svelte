@@ -3,12 +3,15 @@
 	import i18n from '$lib/i18n';
 	import {
 		getOfficeCatalog,
+		hasOfficeReviewSource,
 		officeAccessState,
 		officeDeploymentState,
 		officeOperationsRemaining,
+		officeReviewDate,
 		ThereRequestError,
 		type OfficeCatalog,
 		type OfficeOperations,
+		type OfficePortfolioSystem,
 		type OfficeUpdateReceipt
 	} from '$lib/apis/there';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
@@ -18,7 +21,8 @@
 	export let submit: (
 		action: 'sync' | 'rollback',
 		generation: number,
-		signal: AbortSignal
+		signal: AbortSignal,
+		system?: OfficePortfolioSystem
 	) => Promise<OfficeUpdateReceipt>;
 
 	const sourceLabels: Record<OfficeCatalog['source_deployment_status'], string> = {
@@ -81,6 +85,30 @@
 		retry: 'Automatic sync retry scheduled'
 	};
 	const systems = { share: 'Share', order: 'Order', slot: 'Slot', web: 'Web' };
+	const portfolioMessages = {
+		sync: 'Historical index synced.',
+		rollback: 'Previous historical index restored.',
+		unchanged: 'Historical index unchanged.',
+		duplicate: 'Historical index request already processed.',
+		conflict: 'Historical index changed. Check the latest generation before retrying.',
+		failed: 'Historical index update failed. Retry with a new request.',
+		unconfirmed: 'Historical index update unconfirmed. Check the index before retrying.',
+		denied: 'Historical index access changed. Review your permissions.'
+	};
+	type PortfolioOutcome =
+		| OfficeUpdateReceipt['status']
+		| 'conflict'
+		| 'failed'
+		| 'unconfirmed'
+		| 'denied';
+	type PortfolioNotice = {
+		system: OfficePortfolioSystem;
+		outcome: PortfolioOutcome;
+		label: string;
+	};
+	let portfolioNotice: PortfolioNotice | undefined;
+	let portfolioConfirm: OfficePortfolioSystem | undefined;
+	let expanded: Partial<Record<OfficePortfolioSystem, boolean>> = {};
 	const channels = { web: 'Web', api: 'API', protocol: 'Protocols', action: 'Actions' };
 	const button =
 		'inline-flex items-center justify-center gap-2 rounded-xl border border-gray-200 px-3 py-2 text-sm hover:bg-gray-50 disabled:opacity-40 dark:border-gray-700 dark:hover:bg-gray-800';
@@ -121,6 +149,8 @@
 		secondsLeft = 0;
 		snapshot = null;
 		confirming = false;
+		portfolioConfirm = undefined;
+		portfolioNotice = undefined;
 		busy = false;
 		message = '';
 		receipt = undefined;
@@ -150,18 +180,23 @@
 		}
 	}
 
-	async function refresh(action?: 'sync' | 'rollback') {
+	async function refresh(action?: 'sync' | 'rollback', system?: OfficePortfolioSystem) {
 		if (busy || document.hidden) return;
-		const prior = snapshot;
-		if (action && !prior?.permissions[action]) return;
-		if (action === 'sync' && confirming) return;
+		const prior = system
+			? snapshot?.reviewed_systems?.find((row) => row.system === system)
+			: snapshot;
+		if (system && !snapshot?.access?.portfolio) return;
+		if (action && !prior?.permissions?.[action]) return;
+		if (action === 'sync' && (confirming || portfolioConfirm)) return;
 		if (
 			action === 'rollback' &&
-			(!confirming ||
-				prior?.index.previous_generation == null ||
+			((system ? portfolioConfirm !== system : !confirming) ||
+				prior?.index?.previous_generation == null ||
 				prior.index.status === 'source_unavailable')
 		)
 			return;
+		const open = { ...expanded };
+		if (system) open[system] = true;
 		clear();
 		operation = new AbortController();
 		const signal = operation.signal;
@@ -169,12 +204,18 @@
 		busy = true;
 		failed = false;
 		try {
-			if (action && prior) {
+			if (action && prior?.index) {
 				try {
-					const result = await submit(action, prior.index.generation, signal);
+					const result = await submit(action, prior.index.generation, signal, system);
 					if (!isCurrent(signal)) return;
 					receipt = result.status;
-					if (receipt === 'duplicate') {
+					if (system) {
+						portfolioNotice = {
+							system,
+							outcome: receipt,
+							label: portfolioMessages[receipt === 'applied' ? action : receipt]
+						};
+					} else if (receipt === 'duplicate') {
 						message = 'This request was already processed. No further update was made.';
 					} else if (receipt === 'unchanged') {
 						message = 'The request completed without creating a new index generation.';
@@ -183,8 +224,20 @@
 					}
 				} catch (error) {
 					if (!isCurrent(signal)) return;
-					if (denied(error)) throw error;
-					if (error instanceof ThereRequestError && error.catalogUpdateFailed) {
+					if (
+						denied(error) &&
+						(!system || (error instanceof ThereRequestError && error.status === 401))
+					)
+						throw error;
+					if (system) {
+						let outcome: Exclude<PortfolioOutcome, OfficeUpdateReceipt['status']> = 'unconfirmed';
+						if (denied(error)) outcome = 'denied';
+						else if (error instanceof ThereRequestError && error.catalogUpdateFailed)
+							outcome = 'failed';
+						else if (error instanceof ThereRequestError && error.status === 409)
+							outcome = 'conflict';
+						portfolioNotice = { system, outcome, label: portfolioMessages[outcome] };
+					} else if (error instanceof ThereRequestError && error.catalogUpdateFailed) {
 						message = 'Catalog update failed. Retry with a new request.';
 					} else if (error instanceof ThereRequestError && error.status === 409) {
 						message = 'The index changed. Review the latest version before retrying.';
@@ -200,6 +253,10 @@
 				const status = next.operations;
 				// The main catalog and its verification timer can outlive this short lease.
 				delete next.operations;
+				expanded = open;
+				if (system && !next.reviewed_systems?.some((row) => row.system === system && row.index)) {
+					portfolioNotice = undefined;
+				}
 				snapshot = next;
 				updateVerification(next, requestedAt, signal);
 				if (status && focus === focusEpoch && document.hasFocus() && !document.hidden) {
@@ -257,6 +314,15 @@
 	</header>
 	{#if message}<p role="status" data-office-receipt={receipt}>{$i18n.t(message)}</p>{/if}
 	{#if failed}
+		{#if portfolioNotice}
+			<p
+				role="status"
+				data-portfolio-message={portfolioNotice.system}
+				data-portfolio-result={portfolioNotice.outcome}
+			>
+				{systems[portfolioNotice.system]} · {$i18n.t(portfolioNotice.label)}
+			</p>
+		{/if}
 		<p role="alert" class="text-red-600 dark:text-red-400">
 			{$i18n.t(
 				receipt
@@ -545,7 +611,7 @@
 					<button
 						type="button"
 						class={button}
-						disabled={index.previous_generation == null || confirming}
+						disabled={index.previous_generation == null || confirming || !!portfolioConfirm}
 						on:click={() => (confirming = true)}
 					>
 						<ClockRotateRight />{$i18n.t('Roll back index')}
@@ -555,7 +621,7 @@
 					<button
 						type="button"
 						class="rounded-xl bg-gray-900 px-4 py-2 font-medium text-white disabled:opacity-40 dark:bg-white dark:text-gray-900"
-						disabled={confirming}
+						disabled={confirming || !!portfolioConfirm}
 						on:click={() => refresh('sync')}
 					>
 						{$i18n.t(index.paused ? 'Sync and resume' : 'Sync now')}
@@ -706,6 +772,157 @@
 						</tbody>
 					</table>
 				</div>
+				{#if snapshot.access?.portfolio}
+					{#each snapshot.reviewed_systems as row (row.system)}
+						{#if row.index && row.permissions}
+							{@const portfolio = row.index}
+							{@const confirm = portfolioConfirm === row.system}
+							<details
+								data-office-portfolio={row.system}
+								data-portfolio-index={portfolio.status}
+								bind:open={expanded[row.system]}
+								on:toggle={(event) => {
+									if (!event.currentTarget.open && portfolioConfirm === row.system)
+										portfolioConfirm = undefined;
+								}}
+								class="min-w-0 break-words rounded-xl border border-gray-100 px-3 dark:border-gray-800"
+							>
+								<summary class="cursor-pointer select-none py-3 text-sm font-medium">
+									{systems[row.system]} · {$i18n.t('Historical index')}
+									<span
+										data-portfolio-generation={portfolio.generation}
+										class="{secondary} ms-1 inline-block"
+									>
+										{$i18n.t('Index generation')}
+										{number.format(portfolio.generation)}
+									</span>
+								</summary>
+								<div class="min-w-0 space-y-2 pb-3 text-xs sm:text-sm">
+									{#if portfolioNotice?.system === row.system}
+										<p
+											role="status"
+											data-portfolio-message={row.system}
+											data-portfolio-result={portfolioNotice.outcome}
+											class="font-medium"
+										>
+											{systems[row.system]} · {$i18n.t(portfolioNotice.label)}
+										</p>
+									{/if}
+									<p>
+										{$i18n.t(
+											!hasOfficeReviewSource(row)
+												? 'Historical source unavailable. Updates disabled.'
+												: portfolio.status === 'damaged'
+													? 'Historical index damaged. Rollback disabled.'
+													: indexLabels[portfolio.status]
+										)}
+									</p>
+									<div class="{secondary} flex flex-wrap gap-x-3 gap-y-1">
+										{#if portfolio.updated_at}
+											<span
+												>{$i18n.t('Last updated')} {date.format(portfolio.updated_at * 1000)}</span
+											>
+										{/if}
+										{#if portfolio.automation}
+											<span>{$i18n.t(automationLabels[portfolio.automation])}</span>
+										{/if}
+										{#if portfolio.next_check}
+											<span>{$i18n.t('Next check')} {date.format(portfolio.next_check * 1000)}</span
+											>
+										{/if}
+									</div>
+									{#if portfolio.history?.length}
+										<ol class="divide-y divide-gray-100 dark:divide-gray-800">
+											{#each portfolio.history as item (item.generation)}
+												<li class="space-y-1 py-2" data-portfolio-history={item.generation}>
+													<div class="flex min-w-0 flex-wrap justify-between gap-x-2 gap-y-1">
+														<span
+															>{$i18n.t('Index generation')} {number.format(item.generation)}</span
+														>
+														<span class={secondary}>
+															{$i18n.t('Source review date')}
+															{officeReviewDate(item.version)}
+														</span>
+													</div>
+													<div class="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+														<span>{$i18n.t('Added')} {number.format(item.added)}</span>
+														<span>{$i18n.t('Changed')} {number.format(item.changed)}</span>
+														<span>{$i18n.t('Removed')} {number.format(item.removed)}</span>
+													</div>
+												</li>
+											{/each}
+										</ol>
+									{/if}
+									<div class="flex flex-wrap gap-2">
+										{#if !row.permissions.sync && !row.permissions.rollback}
+											<span class={secondary}>{$i18n.t('Read only')}</span>
+										{/if}
+										{#if row.permissions.sync}
+											<button
+												type="button"
+												data-portfolio-action="sync"
+												class="{button} max-w-full"
+												disabled={confirming || !!portfolioConfirm}
+												on:click={() => refresh('sync', row.system)}
+											>
+												{$i18n.t(
+													portfolio.paused
+														? 'Sync and resume historical index'
+														: 'Sync historical index'
+												)}
+											</button>
+										{/if}
+										{#if row.permissions.rollback}
+											<button
+												type="button"
+												data-portfolio-action="rollback"
+												class="{button} max-w-full"
+												disabled={confirming || !!portfolioConfirm}
+												on:click={() => (portfolioConfirm = row.system)}
+											>
+												{$i18n.t('Roll back historical index')}
+											</button>
+										{/if}
+									</div>
+									{#if confirm && row.permissions.rollback && portfolio.previous_generation != null}
+										<div class="space-y-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-850">
+											<p class="font-medium">
+												{$i18n.t(
+													'Restore the {{system}} historical index from generation {{generation}}?',
+													{
+														system: systems[row.system],
+														generation: portfolio.previous_generation
+													}
+												)}
+											</p>
+											<p class={secondary}>
+												{$i18n.t(
+													'Restoring the index pauses automatic sync until the next successful manual sync.'
+												)}
+											</p>
+											<div class="flex flex-wrap gap-2">
+												<button
+													type="button"
+													data-portfolio-action="cancel"
+													class={button}
+													on:click={() => (portfolioConfirm = undefined)}
+													>{$i18n.t('Cancel')}</button
+												>
+												<button
+													type="button"
+													data-portfolio-action="confirm"
+													class="{button} max-w-full text-red-600 dark:text-red-400"
+													on:click={() => refresh('rollback', row.system)}
+													>{$i18n.t('Confirm historical rollback')}</button
+												>
+											</div>
+										</div>
+									{/if}
+								</div>
+							</details>
+						{/if}
+					{/each}
+				{/if}
 			</section>
 		{/if}
 	{/if}

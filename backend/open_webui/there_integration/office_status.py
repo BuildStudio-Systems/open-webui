@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
 from threading import BoundedSemaphore
 
 GRANT = ('operations.status', 'read')
@@ -18,6 +19,52 @@ _FIELDS = {*_ENUMS, 'checked_at', 'oldest_observed_at', 'expires_at'}
 _CAPACITY = 2
 _READERS = ThreadPoolExecutor(max_workers=_CAPACITY, thread_name_prefix='office-status')
 _SLOTS = BoundedSemaphore(_CAPACITY)
+
+
+@asynccontextmanager
+async def maintenance(app):
+    """Own only a registered, enabled status lifecycle. The catalog works without it."""
+    state = app.state
+    source = getattr(state, 'office_source', None)
+    registry = getattr(state, 'office_operations_registry', None)
+    if source is None or registry is None or getattr(state, 'office_operations', None) is not None:
+        yield
+        return
+    try:
+        from integrations.operations.status_registry import StatusRegistry
+    except ImportError:
+        StatusRegistry = None
+    if type(registry) is not StatusRegistry:
+        yield
+        return
+
+    bound = False
+    cleanup_due = True
+    try:
+        with suppress(Exception):
+            async with asyncio.timeout(4):
+                ready = await registry.start()
+            if (
+                ready is True
+                and getattr(state, 'office_source', None) is source
+                and getattr(state, 'office_operations_registry', None) is registry
+                and getattr(state, 'office_operations', None) is None
+            ):
+                state.office_operations = registry
+                bound = True
+        if not bound:
+            with suppress(Exception):
+                async with asyncio.timeout(1):
+                    await registry.close()
+                cleanup_due = False
+        yield
+    finally:
+        if bound and getattr(state, 'office_operations', None) is registry:
+            state.office_operations = None
+        if cleanup_due:
+            with suppress(Exception):
+                async with asyncio.timeout(1):
+                    await registry.close()
 
 
 async def _read(provider, subject):
@@ -66,6 +113,13 @@ async def prepare(request, user):
     subject = user.id
     try:
         from integrations.operations.management_status import OperationsStatus
+        from integrations.operations.status_registry import StatusRegistry
+
+        if (
+            type(resolver) is StatusRegistry
+            and getattr(request.app.state, 'office_operations_registry', None) is not resolver
+        ):
+            return None
 
         async with asyncio.timeout(1.5):
             provider = await resolver(request, user)
@@ -87,9 +141,15 @@ async def prepare(request, user):
 
 
 def _confirmation(request, user, subject, resolver, provider, generation, first, initial_end, started):
+    from integrations.operations.status_registry import StatusRegistry
+
     def still_current():
         return (
             resolver is getattr(request.app.state, 'office_operations', None)
+            and (
+                type(resolver) is not StatusRegistry
+                or resolver is getattr(request.app.state, 'office_operations_registry', None)
+            )
             and user.id == subject
             and user.role == 'admin'
             and provider.generation() is generation

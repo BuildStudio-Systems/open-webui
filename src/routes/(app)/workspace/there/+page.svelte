@@ -38,6 +38,7 @@
 		updateThereChunk,
 		updateThereFaq,
 		uploadThereDocument,
+		type OfficePortfolioSystem,
 		type ThereDocument,
 		type ThereChunk,
 		type ThereChunkRevision,
@@ -194,12 +195,13 @@
 	function submitOfficeUpdate(
 		action: 'sync' | 'rollback',
 		generation: number,
-		signal: AbortSignal
+		signal: AbortSignal,
+		system?: OfficePortfolioSystem
 	) {
-		const name = `office-${action}`;
+		const name = system ? `office-${system}-${action}` : `office-${action}`;
 		return writeIntent(name, [$user?.id, generation], async (key) => {
 			try {
-				return await updateOfficeCatalog(localStorage.token, action, generation, key, signal);
+				return await updateOfficeCatalog(localStorage.token, action, generation, key, signal, system);
 			} catch (error) {
 				if (error instanceof ThereRequestError && error.catalogUpdateFailed &&
 					intents.get(name)?.key === key) {

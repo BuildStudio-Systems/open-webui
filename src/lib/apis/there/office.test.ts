@@ -4,6 +4,7 @@ import {
 	officeAccessState,
 	officeDeploymentState,
 	officeOperationsRemaining,
+	officeReviewDate,
 	updateOfficeCatalog,
 	hasOfficeNavigation,
 	locateOfficePage
@@ -139,6 +140,172 @@ describe('Finance employee navigation', () => {
 			clock.mockRestore();
 		}
 	});
+});
+
+describe('Historical indexes with independent privileges', () => {
+	const access = {
+		inventory: true,
+		portfolio: true,
+		sync: true,
+		rollback: false,
+		business_data: false,
+		execute: false
+	};
+	const previous = {
+		generation: 1,
+		version: '20261229',
+		updated_at: 1798500000,
+		added: 7,
+		changed: 0,
+		removed: 0,
+		matches_source: false
+	};
+	const current = {
+		...previous,
+		generation: 2,
+		version: '20261230',
+		updated_at: 1800000000,
+		added: 1,
+		matches_source: true
+	};
+	const index = {
+		...overview.index,
+		generation: 2,
+		previous_generation: 1,
+		history: [current, previous],
+		automation: 'off',
+		next_check: null
+	};
+	const permissions = { sync: false, rollback: true };
+	const row = { ...historical, index, permissions };
+	const load = (patch: object = {}, grants: unknown = access) => {
+		setup({
+			...overview,
+			access: grants,
+			reviewed_systems: [
+				{ ...row, ...patch },
+				{ ...row, system: 'slot' }
+			]
+		});
+		return getOfficeCatalog('test-session');
+	};
+
+	it('retains independent grants and review dates without treating them as releases', async () => {
+		const catalog = await load({ permissions: { sync: true, rollback: true } });
+		const [share, slot] = catalog.reviewed_systems!;
+		expect(catalog.permissions).toEqual(overview.permissions);
+		expect(share.permissions).toEqual({ sync: true, rollback: true });
+		expect(slot.permissions).toEqual(permissions);
+		expect(share.release).toBe(historical.release);
+		expect(officeReviewDate(share.index!.history![0].version)).toBe('2026-12-30');
+		expect(officeReviewDate('20240229')).toBe('2024-02-29');
+	});
+
+	it('does not trust embedded writes without a verified portfolio grant', async () => {
+		setup({ ...overview, reviewed_systems: [row] });
+		const catalog = await getOfficeCatalog('test-session');
+		expect(catalog.reviewed_systems).toEqual([historical]);
+		await expect(load({}, { ...access, portfolio: false })).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		{ index: undefined },
+		{ permissions: undefined },
+		{ permissions: null },
+		{ index: null },
+		{ permissions: { sync: 'true', rollback: false } },
+		{ permissions: { sync: true, rollback: true, execute: true } },
+		{ index: { ...index, previous_generation: 0 } },
+		{ index: { ...index, generation: 3 } },
+		{ index: { ...index, automation: 'retry', next_check: null } },
+		{ index: { ...index, status: 'active' } },
+		{ index: { ...index, updated_at: -1 } },
+		{ index: { ...index, history: [{ ...current, version: '576' }, previous] } },
+		{ index: { ...index, history: [{ ...current, version: '20260229' }, previous] } },
+		{ index: { ...index, history: [{ ...current, version: '20261301' }, previous] } },
+		{ index: { ...index, history: [{ ...current, version: '202612300' }, previous] } },
+		{ index: { ...index, history: [current, { ...previous, extra: 'bad' }] } },
+		{ index: { ...index, history: [previous, current] } }
+	])('isolates one invalid historical index without blocking the others', async (patch) => {
+		const catalog = await load(patch);
+		expect(catalog.reviewed_systems![0]).toEqual(historical);
+		expect(catalog.reviewed_systems![1].permissions).toEqual(permissions);
+		expect(catalog.index).toEqual(overview.index);
+	});
+
+	it.each([
+		{ source_status: 'pending_review' },
+		{ source_status: 'unverified' },
+		{ observed_date: null },
+		{ observed_date: '2026-02-29' },
+		{ release: null },
+		{ index: { ...index, status: 'source_unavailable' } }
+	])('blocks historical writes if the source cannot be used', async (patch) => {
+		const catalog = await load({ ...patch, permissions: { sync: true, rollback: true } });
+		expect(catalog.reviewed_systems![0].permissions).toEqual({ sync: false, rollback: false });
+	});
+
+	it.each([
+		{ ...index, status: 'damaged' },
+		{ ...index, status: 'empty' },
+		{
+			...index,
+			status: 'empty',
+			generation: 0,
+			history: [],
+			previous_generation: null,
+			updated_at: null
+		},
+		{ ...index, generation: 1, history: [previous], previous_generation: null }
+	])('only allows granted manual sync when rollback is unsafe', async (state) => {
+		const catalog = await load({ index: state, permissions: { sync: true, rollback: true } });
+		expect(catalog.reviewed_systems![0].permissions).toEqual({ sync: true, rollback: false });
+	});
+
+	it.each(['share', 'order', 'slot', 'web'] as const)(
+		'binds %s actions to a fixed scoped endpoint, one receipt and the visible generation',
+		async (system) => {
+			for (const action of ['sync', 'rollback'] as const) {
+				const mock = setup({ status: 'applied', extra: 'ignored' });
+				const signal = new AbortController().signal;
+				const key = `test-${system}-${action}`;
+				expect(await updateOfficeCatalog('test-session', action, 2, key, signal, system)).toEqual({
+					status: 'applied'
+				});
+				expect(mock).toHaveBeenCalledOnce();
+				const [url, options] = mock.mock.calls[0];
+				expect(url).toBe(`/api/v1/there/office/catalog/${system}/${action}`);
+				expect(options.headers.get('Authorization')).toBe('Bearer test-session');
+				expect(options.headers.get('Idempotency-Key')).toBe(key);
+				expect(options.signal).toBe(signal);
+				expect(options.method).toBe('POST');
+				expect(options.redirect).toBe('error');
+				expect(JSON.parse(options.body)).toEqual({ expected_generation: 2 });
+			}
+		}
+	);
+
+	it.each(['finance', '', '../web', 'unknown', 'share/rollback', null])(
+		'never submits a dynamic path or falls back to Finance for %s',
+		async (system) => {
+			const mock = setup({ status: 'applied' });
+			await expect(
+				updateOfficeCatalog('test-session', 'sync', 2, 'test', undefined, system as 'share')
+			).rejects.toMatchObject({ status: 403 });
+			expect(mock).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each([403, 404, 409, 422, 503])(
+		'does not retry a historical write after %i',
+		async (status) => {
+			const mock = setup({ detail: 'catalog_update_failed' }, status);
+			await expect(
+				updateOfficeCatalog('test-session', 'rollback', 2, 'test', undefined, 'web')
+			).rejects.toMatchObject({ status, catalogUpdateFailed: status === 422 });
+			expect(mock).toHaveBeenCalledOnce();
+		}
+	);
 });
 
 describe('Systems and Monitor read-only snapshot', () => {

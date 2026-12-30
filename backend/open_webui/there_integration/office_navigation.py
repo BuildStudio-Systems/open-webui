@@ -92,7 +92,6 @@ async def locate(source, native, query, connect, check, finalize):
         native.request,
         confirm_release=confirm,
     )
-    final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
     async with connect() as db:
         keys = tuple(hit['id'] for hit in result['hits'])
         if generation != await active(db, edition, lock=True, keys=keys):
@@ -107,6 +106,8 @@ async def locate(source, native, query, connect, check, finalize):
                 verified = False
             if not verified:
                 return {'status': 'denied', 'hits': []}
+        # The deployment can change while the owner rechecks the session and receipt.
+        final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
         await finalize()
     if result['hits']:
         remaining = int((min(expires, initial_deadline, final_deadline, native.deadline) - time.time()) * 1000)

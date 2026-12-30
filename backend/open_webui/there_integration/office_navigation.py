@@ -110,6 +110,8 @@ async def locate(source, native, query, connect, check, finalize):
         final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
         web_deadline = await finalize()
     if result['hits']:
+        if not native.valid():
+            return {'status': 'denied', 'hits': []}
         deadline = min(expires, initial_deadline, final_deadline, native.deadline, web_deadline)
         remaining = int((deadline - time.time()) * 1000)
         if remaining < 1:

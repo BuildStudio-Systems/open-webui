@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import json
 import re
 import time
+from contextvars import Context
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -29,6 +31,40 @@ class RecordedFailure(SourceFailure):
 
 class NotDue(Exception):
     pass
+
+
+SOURCE_READ_SECONDS = 5
+_reads = {}
+
+
+async def _load_source(system, load):
+    """Bound lock occupancy without treating cancellation as a source failure.
+
+    The registered loaders only read software metadata via asyncio.to_thread.
+    Cancelling the awaiter does not stop that thread. Retain at most one read
+    per system per loop until it really completes, discarding any late result.
+    Never give this task a database session, request context or commit callback.
+    """
+    loop = asyncio.get_running_loop()
+    key = (loop, system)
+    pending = _reads.get(key)
+    if pending is not None and not pending.done():
+        raise TimeoutError('source_read_busy')
+
+    def finished(task):
+        if _reads.get(key) is task:
+            del _reads[key]
+        if not task.cancelled():
+            task.exception()  # Observe abandoned failures without logging source details.
+
+    deadline = loop.time() + SOURCE_READ_SECONDS
+    task = loop.create_task(load(), context=Context())
+    _reads[key] = task
+    task.add_done_callback(finished, context=Context())
+    done, _ = await asyncio.wait({task}, timeout=SOURCE_READ_SECONDS)
+    if not done or loop.time() >= deadline:
+        raise TimeoutError('source_read_timeout')
+    return task.result()
 
 
 def table(name, *columns):
@@ -274,34 +310,54 @@ async def verify_documents(db, version, *, keys=None, lock=False):
         raise SourceFailure('missing_document')
 
 
-async def _ingest(db, system, source):
-    if not 0 < len(source.documents) <= 10000 or any(
-        type(entry.key) is not str or type(entry.data) is not str for entry in source.documents
+def _source_manifest(system, source):
+    """Use the same immutable, complete source for sync and rollback eligibility."""
+    from integrations.knowledge_catalog.source import Document, Edition
+
+    if (
+        type(source) is not Edition
+        or type(source.system) is not str
+        or source.system != system
+        or not _valid_source_ids(source)
+        or type(source.digest) is not str
+    ):
+        raise SourceFailure('invalid_source_version')
+    if (
+        type(source.documents) is not tuple
+        or not 0 < len(source.documents) <= 10000
+        or any(
+            type(entry) is not Document
+            or type(entry.key) is not str
+            or type(entry.data) is not str
+            or '\x00' in entry.data
+            for entry in source.documents
+        )
     ):
         raise SourceFailure('invalid_documents')
     manifest = {entry.key: entry.digest for entry in source.documents}
     if (
         not _valid_manifest(manifest)
         or len(manifest) != len(source.documents)
-        or source.system != system
         or source.digest != edition_digest(system, source.version, source.revision, source.registry, manifest)
     ):
         raise SourceFailure('invalid_source')
+    if any(fingerprint(entry.data) != entry.digest for entry in source.documents):
+        raise SourceFailure('invalid_document')
+    return manifest
+
+
+async def _ingest(db, system, source, manifest):
     found = await _existing(db, system, manifest, lock=True)
     missing = []
     for entry in source.documents:
-        if fingerprint(entry.data) != entry.digest:
-            raise SourceFailure('invalid_document')
         if entry.key not in found:
             missing.append(dict(system=system, item=entry.key, digest=entry.digest, payload=entry.data))
     if missing:
         await db.execute(sa.insert(documents), missing)
-    return manifest
 
 
 async def _prepare(db, system, source, current, rollback):
-    if not _valid_source_ids(source):
-        raise SourceFailure('invalid_source_version')
+    manifest = _source_manifest(system, source)
     recent_versions = await recent(db, system, current.generation)
     if rollback:
         if current.generation <= 1:
@@ -314,7 +370,7 @@ async def _prepare(db, system, source, current, rollback):
         await verify_documents(db, recent_versions[0], lock=True)
         await verify_documents(db, previous, lock=True)
     else:
-        manifest = await _ingest(db, system, source)
+        await _ingest(db, system, source, manifest)
         digest = source.digest
     old = recent_versions[0] if recent_versions else None
     if old and old.digest == digest:
@@ -338,20 +394,29 @@ async def _prepare(db, system, source, current, rollback):
     return generation
 
 
-async def _claim(db, condition, actor, request_id, operation, scope, automatic):
-    locked = await db.execute(sa.update(head).where(condition).values(generation=head.c.generation))
+async def _claim(db, condition, actor, request_id, operation, scope, automatic, check):
+    if automatic and db.get_bind().dialect.name == 'postgresql':
+        # A competing manual writer must not stall the remaining systems in this pass.
+        query = sa.select(head.c.system).where(condition).with_for_update(skip_locked=True)
+        locked = await db.scalar(query) is not None
+    else:
+        result = await db.execute(sa.update(head).where(condition).values(generation=head.c.generation))
+        locked = result.rowcount == 1
     prior = (
         await db.execute(
             sa.select(ThereOperation).where(ThereOperation.user_id == actor, ThereOperation.request_id == request_id)
         )
     ).scalar_one_or_none()
     if prior:
+        await check()
         if prior.action != operation or prior.resource_id != scope:
             raise Conflict()
-        if prior.state != 'succeeded':
+        if prior.state == 'failed' and prior.error_code in {'source_unavailable', 'source_timeout'}:
             raise RecordedFailure('previous_failure')
+        if prior.state != 'succeeded' or prior.error_code is not None:
+            raise SourceFailure('unconfirmed_operation')
         return False
-    if locked.rowcount != 1:
+    if not locked:
         if automatic:
             raise NotDue()
         raise Conflict()
@@ -369,8 +434,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
     if automatic:
         condition &= (head.c.next_check <= now) & head.c.paused.is_(False)
     try:
-        if not await _claim(db, condition, actor, request_id, operation, scope, automatic):
-            await check()
+        if not await _claim(db, condition, actor, request_id, operation, scope, automatic, check):
             return 'duplicate'
         current = await state(db, system)
         audit = ThereOperation(
@@ -386,15 +450,14 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
         db.add(audit)
         await db.flush()
         try:
-            source = await load()
-            if source.system != system:
-                raise SourceFailure('wrong_system')
+            source = await _load_source(system, load)
             async with db.begin_nested():
                 generation = await _prepare(db, system, source, current, action == 'rollback')
-        except (SourceFailure, OSError, ValueError):
+        except (SourceFailure, OSError, ValueError) as exc:
             failures = current.failures + 1
             retry = int(time.time()) + min(3600, 30 * (2 ** min(failures - 1, 7)))
-            audit.state, audit.error_code = 'failed', 'source_unavailable'
+            audit.state = 'failed'
+            audit.error_code = 'source_timeout' if isinstance(exc, TimeoutError) else 'source_unavailable'
             await db.execute(
                 sa.update(head)
                 .where(condition)
@@ -421,10 +484,10 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
             )
         audit.updated_at = int(time.time())
         await check()
-        failed = audit.state == 'failed'
+        failure_code = audit.error_code
         await db.commit()
-        if failed:
-            raise RecordedFailure('source_unavailable')
+        if failure_code:
+            raise RecordedFailure(failure_code)
         return 'applied' if generation != expected else 'unchanged'
     except IntegrityError as exc:
         await db.rollback()

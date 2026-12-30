@@ -238,6 +238,8 @@ async def employee_context(request, user):
 
     async def finalize():
         # A local logout or a provider replacement may occur during Finance I/O.
+        if not await native.confirm_assignment():
+            reject(403)
         await current_user(request, user)
         require_providers()
         if not native.valid():
@@ -262,8 +264,10 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
                 final = await asyncio.to_thread(source.deployment_deadline, edition)
                 await finalize()
             check_deadline(request)
-            if time.time() >= min(deadline, final):
+            if time.time() >= min(deadline, final, native.deadline):
                 reject(503)
+            if not native.valid():
+                reject(403)
             return {'available': True}
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
@@ -548,7 +552,9 @@ async def catalog_lifespan(app):
             elif callable(owner):
                 managed = directory.provider(registered)
                 app.state.office_binding = managed
-            source.linked_provider = managed
+        # Freeze the absence of a directory too. Late registration cannot
+        # substitute a request-only resolver for the two owner checks.
+        app.state.office_source.linked_provider = managed
         if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
             app.state.office_automatic = True
             task = asyncio.create_task(synchronize(app, app.state.office_source))

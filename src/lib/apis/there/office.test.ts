@@ -20,11 +20,11 @@ afterEach(() => {
 const source = {
 	version: '576',
 	catalog_status: 'released_source',
-	total: 2,
-	by_channel: { web: 1, api: 1, protocol: 0, action: 0 },
-	navigation_candidates: 1,
-	held: 1,
-	reviewed_held_relations: 0,
+	total: 1230,
+	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
+	navigation_candidates: 90,
+	held: 1140,
+	reviewed_held_relations: 100,
 	executable: 0
 };
 
@@ -34,7 +34,13 @@ const overview = {
 	source_catalog: source,
 	source_deployment_status: 'unverified',
 	source_verified_at: null,
-	candidate_catalogs: [{ ...source, version: '586', catalog_status: 'candidate' }],
+	candidate_catalogs: [
+		{
+			...source, version: '586', catalog_status: 'candidate', total: 51, held: 51,
+			navigation_candidates: 0, reviewed_held_relations: 0,
+			by_channel: { web: 12, api: 22, protocol: 12, action: 5 }
+		}
+	],
 	index: {
 		status: 'ready',
 		generation: 8,
@@ -802,6 +808,26 @@ describe('Finance index history and automatic checks', () => {
 });
 
 describe('THERE business catalog', () => {
+	it.each([
+		{ version: '586' },
+		{ version: '576-dev' },
+		{ total: 1281 },
+		{ held: 1139 },
+		{ navigation_candidates: 91 },
+		{ reviewed_held_relations: 1141 },
+		{ executable: 1 },
+		{ by_channel: { ...source.by_channel, web: 120, api: 1033 } },
+		{ by_channel: { ...source.by_channel, extra: 1 } }
+	])('rejects mixed or impossible released coverage before rendering', async (patch) => {
+		setup({ ...overview, source_catalog: { ...source, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('rejects an executable candidate even from a legacy source without status', async () => {
+		setup({ ...overview, candidate_catalogs: [{ ...overview.candidate_catalogs[0], executable: 1 }] });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	const candidate = {
 		...overview.candidate_catalogs[0],
 		total: 51,

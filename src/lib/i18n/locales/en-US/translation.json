@@ -3491,6 +3491,8 @@
   "Pending review": "Pending review",
   "Executable actions": "Executable actions",
   "Reviewed page-to-API links": "Reviewed page-to-API links",
+  "Records without a reviewed link": "{{remaining}} records still need a link review.",
+  "Reviewing a link does not enable API access.": "Reviewing a link does not enable API access.",
   "Index generation": "Index generation",
   "Last updated": "Last updated",
   "Changes since generation {{generation}}": "Changes since generation {{generation}}",

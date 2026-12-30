@@ -629,6 +629,22 @@ const validInventory = (row: OfficeCatalogInventory) =>
 		row.by_channel?.action
 	].every(isCount);
 
+// The reviewed 576 release is immutable. Only its source-review count can grow.
+const validFinanceSource = (row: OfficeCatalogInventory) =>
+	validInventory(row) &&
+	row.catalog_status === 'released_source' &&
+	row.version === '576' &&
+	row.total === 1230 &&
+	row.held === 1140 &&
+	row.navigation_candidates === 90 &&
+	row.executable === 0 &&
+	row.reviewed_held_relations <= row.held &&
+	Object.keys(row.by_channel).length === 4 &&
+	row.by_channel.web === 119 &&
+	row.by_channel.api === 1034 &&
+	row.by_channel.protocol === 71 &&
+	row.by_channel.action === 6;
+
 const validCandidates = ({
 	candidate_source_status: status,
 	candidate_catalogs: rows
@@ -636,8 +652,8 @@ const validCandidates = ({
 	if (!Array.isArray(rows)) return false;
 	if (status === 'absent' || status === 'unavailable') return rows.length === 0;
 	if (!rows.every((row) => validInventory(row) && row.catalog_status === 'candidate')) return false;
-	if (status === undefined) return true;
-	if (status !== 'verified' || rows.length !== 1) return false;
+	if (status === undefined && rows.length === 0) return true;
+	if ((status !== undefined && status !== 'verified') || rows.length !== 1) return false;
 	const [row] = rows;
 	const { web, api, protocol, action } = row.by_channel;
 	return (
@@ -729,8 +745,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	if (
 		result?.status !== 'ok' ||
 		result.system !== 'finance' ||
-		!validInventory(result.source_catalog) ||
-		result.source_catalog.catalog_status !== 'released_source' ||
+		!validFinanceSource(result.source_catalog) ||
 		!validCandidates(result) ||
 		!deploymentStatuses.includes(result.source_deployment_status) ||
 		!validTime(result.source_verified_at) ||

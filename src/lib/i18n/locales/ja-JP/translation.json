@@ -3479,6 +3479,8 @@
   "Pending review": "審査待ち",
   "Executable actions": "実行可能な操作",
   "Reviewed page-to-API links": "確認済みのページと API の関連",
+  "Records without a reviewed link": "関連が未確認の項目は残り {{remaining}} 件です。",
+  "Reviewing a link does not enable API access.": "関連を確認しても API の利用権限は付与されません。",
   "Index generation": "インデックス世代",
   "Last updated": "最終更新",
   "Changes since generation {{generation}}": "第 {{generation}} 世代からの変更",

@@ -523,12 +523,26 @@
 					>
 				{/each}
 			</div>
-			<p class={secondary}>
-				{$i18n.t('Reviewed page-to-API links')} · {number.format(source.reviewed_held_relations)}
-				{#if source.held > 0}
-					{$i18n.t('of {{held}} pending records', { held: number.format(source.held) })}
-				{/if}
-			</p>
+			<div class="min-w-0 space-y-2" data-office-coverage>
+				<div class="flex flex-wrap items-baseline justify-between gap-1 text-sm">
+					<span id="office-evidence-label">{$i18n.t('Reviewed page-to-API links')}</span>
+					<strong class="tabular-nums">
+						{number.format(source.reviewed_held_relations)} / {number.format(source.held)}
+					</strong>
+				</div>
+				<progress
+					class="block h-2 w-full overflow-hidden rounded-full accent-blue-600"
+					aria-labelledby="office-evidence-label"
+					value={source.reviewed_held_relations}
+					max={source.held}
+				></progress>
+				<p class={secondary}>
+					{$i18n.t('Records without a reviewed link', {
+						remaining: number.format(source.held - source.reviewed_held_relations)
+					})}
+					{$i18n.t('Reviewing a link does not enable API access.')}
+				</p>
+			</div>
 		</article>
 		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
 			<header class="flex flex-wrap items-center justify-between gap-2">

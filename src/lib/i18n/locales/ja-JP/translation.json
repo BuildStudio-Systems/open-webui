@@ -3511,6 +3511,8 @@
   "Historical release": "過去のリリース",
   "Source unverified": "ソース未確認",
   "Other system sources": "他システムのソース",
+  "Current generation {{current}} · Restore from {{target}}": "現在は第 {{current}} 世代 · 第 {{target}} 世代から復元",
+  "Updating the historical index and checking access…": "履歴インデックスの更新と権限の確認を行っています…",
   "Historical index": "履歴インデックス",
   "Source review date": "ソース検証日",
   "Historical index damaged. Rollback disabled.": "履歴インデックスが破損しているため、ロールバックはできません。",

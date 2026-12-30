@@ -77,6 +77,40 @@ async def grants(db, subject, *, lock=False):
     return set((await db.execute(query)).tuples())
 
 
+def remember_session(request, identity, deadline):
+    # Short-lived request state only. Never persist the token or identity in the response.
+    if type(deadline) is not int or not time.time() < deadline < 2**53:
+        reject(403)
+    current = (identity, deadline)
+    if getattr(request.state, 'office_session', current) != current:
+        reject(403)
+    request.state.office_session = current
+    return deadline
+
+
+def check_deadline(request):
+    end = request.state.office_session[1]
+    if time.time() >= end:
+        reject(403)
+    return end
+
+
+async def systems_session(request, user, token):
+    if studio.APP != 'there':
+        reject(503)
+    try:
+        identity = await studio.check(token, fresh=True)
+    except HTTPException as exc:
+        reject(exc.status_code if exc.status_code in (401, 403) else 503)
+    if (
+        studio.APP != 'there' or not studio.ENABLED or type(identity) is not dict
+        or identity.get('external_id') != user.id or identity.get('role') != user.role
+        or type(identity.get('id')) is not str or not 0 < len(identity['id'].strip()) <= 256
+    ):
+        reject(403)
+    return remember_session(request, ('systems', identity['id'], user.id, user.role), identity.get('expires_at'))
+
+
 async def current_user(request, user):
     if not getattr(request.app.state, 'office_source', None):
         reject(404)
@@ -84,16 +118,15 @@ async def current_user(request, user):
     token = bearer[7:] if bearer.lower().startswith('bearer ') else ''
     if (
         user.role not in ('admin', 'user')
+        or len(request.headers.getlist('authorization')) != 1
         or not token
         or token.startswith('sk-')
-        or request.headers.get('x-api-key')
+        or 'x-api-key' in request.headers
         or user.id in ('*', AUTOMATIC)
     ):
         reject(403)
     if studio.ENABLED:
-        identity = await studio.check(token, fresh=True)
-        if type(identity) is not dict or identity.get('external_id') != user.id or identity.get('role') != user.role:
-            reject(403)
+        return await systems_session(request, user, token)
     else:
         from open_webui.utils.auth import decode_token
 
@@ -112,6 +145,7 @@ async def current_user(request, user):
         live = await get_verified_user_by_token(token, redis)
         if live is None or live.id != user.id or live.role != user.role:
             reject(403)
+        return remember_session(request, ('native', claims['jti'], user.id, user.role), claims['exp'])
 
 
 async def authorized(request, user, db, action=None, *, lock=False, system=SYSTEM):
@@ -119,6 +153,7 @@ async def authorized(request, user, db, action=None, *, lock=False, system=SYSTE
         reject(403)
     await current_user(request, user)
     rights = await grants(db, user.id, lock=lock)
+    check_deadline(request)
     if ('finance.inventory', 'read') not in rights:
         reject(403)
     if system != SYSTEM and (system not in office_portfolio.SYSTEMS or office_portfolio.INVENTORY not in rights):
@@ -132,6 +167,7 @@ async def employee_access(request, user, db, *, lock=False):
     await current_user(request, user)
     if ('finance.locate', 'read') not in await grants(db, user.id, lock=lock):
         reject(403)
+    check_deadline(request)
 
 
 async def read_binding(binding, request, user):
@@ -182,6 +218,7 @@ async def employee_context(request, user):
         require_providers()
         if not native.valid():
             reject(403)
+        return check_deadline(request)
 
     return native, revalidate, finalize
 
@@ -200,6 +237,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
                 await revalidate(db)
                 final = await asyncio.to_thread(source.deployment_deadline, edition)
                 await finalize()
+            check_deadline(request)
             if time.time() >= min(deadline, final):
                 reject(503)
             return {'available': True}
@@ -280,10 +318,10 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             initial = await authorized(request, user, db)
             source = request.app.state.office_source
             offline = False
-            finalize = None
+            recheck_deployment = finalize = None
             try:
                 edition = await asyncio.to_thread(source.load)
-                projection, finalize = await asyncio.to_thread(source.prepare_inventory, edition)
+                projection, recheck_deployment, finalize = await asyncio.to_thread(source.prepare_inventory, edition)
             except (OSError, ValueError):
                 edition, projection = source.last_inventory()
                 offline = True
@@ -302,6 +340,8 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             record_read(db, user.id, SYSTEM, 'office.catalog.read', now)
             await db.commit()
             rechecked = await check_ops() if audit_ops else None
+            if recheck_deployment:
+                await asyncio.to_thread(recheck_deployment)
             # The audit commit released our grant locks. Repeat every check,
             # including when the optional operations adapter is absent.
             rights &= await authorized(request, user, db, lock=True)
@@ -311,6 +351,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             index.schedule(details, ('finance.sync', 'write') in automatic, now)
             if finalize:
                 finalize()
+            check_deadline(request)
             project_optional(projection, rights, reviewed, rechecked, automatic, now)
             permissions = {
                 'sync': ('finance.sync', 'write') in rights,
@@ -454,7 +495,15 @@ async def catalog_lifespan(app):
     if root:
         from integrations.knowledge_catalog.source import FinanceSource
 
-        app.state.office_source = FinanceSource(root, attest=getattr(app.state, 'office_attest', None))
+        owner = getattr(app.state, 'office_attest', None)
+
+        def attest():
+            if owner is not getattr(app.state, 'office_attest', None):
+                return None
+            evidence = owner()
+            return evidence if owner is getattr(app.state, 'office_attest', None) else None
+
+        app.state.office_source = FinanceSource(root, attest=attest if callable(owner) else None)
         if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
             app.state.office_automatic = True
             task = asyncio.create_task(synchronize(app, app.state.office_source))

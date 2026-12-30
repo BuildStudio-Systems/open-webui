@@ -108,9 +108,10 @@ async def locate(source, native, query, connect, check, finalize):
                 return {'status': 'denied', 'hits': []}
         # The deployment can change while the owner rechecks the session and receipt.
         final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
-        await finalize()
+        web_deadline = await finalize()
     if result['hits']:
-        remaining = int((min(expires, initial_deadline, final_deadline, native.deadline) - time.time()) * 1000)
+        deadline = min(expires, initial_deadline, final_deadline, native.deadline, web_deadline)
+        remaining = int((deadline - time.time()) * 1000)
         if remaining < 1:
             raise index.SourceFailure('expired_session')
         result['valid_for_ms'] = min(remaining, 30000)

@@ -8,10 +8,12 @@
 		officeDeploymentState,
 		officeOperationsRemaining,
 		officeReviewDate,
+		portfolioRollbackPreview,
 		ThereRequestError,
 		type OfficeCatalog,
 		type OfficeOperations,
 		type OfficePortfolioSystem,
+		type OfficeReviewedSystem,
 		type OfficeUpdateReceipt
 	} from '$lib/apis/there';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
@@ -107,7 +109,7 @@
 		label: string;
 	};
 	let portfolioNotice: PortfolioNotice | undefined;
-	let portfolioConfirm: OfficePortfolioSystem | undefined;
+	let portfolioConfirm: OfficeReviewedSystem | undefined;
 	let expanded: Partial<Record<OfficePortfolioSystem, boolean>> = {};
 	const channels = { web: 'Web', api: 'API', protocol: 'Protocols', action: 'Actions' };
 	const button =
@@ -120,6 +122,7 @@
 	let showHistory = false;
 	let message = '';
 	let receipt: OfficeUpdateReceipt['status'] | undefined;
+	let pendingPortfolio = false;
 	let failed = false;
 	let operation: AbortController | undefined;
 	let verificationTimer: number | undefined;
@@ -137,6 +140,7 @@
 
 	function clearOperations() {
 		focusEpoch++;
+		portfolioConfirm = undefined;
 		window.clearTimeout(operationsTimer);
 		operations = undefined;
 	}
@@ -149,7 +153,7 @@
 		secondsLeft = 0;
 		snapshot = null;
 		confirming = false;
-		portfolioConfirm = undefined;
+		pendingPortfolio = false;
 		portfolioNotice = undefined;
 		busy = false;
 		message = '';
@@ -180,17 +184,18 @@
 		}
 	}
 
-	async function refresh(action?: 'sync' | 'rollback', system?: OfficePortfolioSystem) {
+	async function refresh(action?: 'sync' | 'rollback', target?: OfficeReviewedSystem) {
 		if (busy || document.hidden) return;
+		const system = target?.system;
 		const prior = system
 			? snapshot?.reviewed_systems?.find((row) => row.system === system)
 			: snapshot;
-		if (system && !snapshot?.access?.portfolio) return;
+		if (system && (!snapshot?.access?.portfolio || prior !== target)) return;
 		if (action && !prior?.permissions?.[action]) return;
 		if (action === 'sync' && (confirming || portfolioConfirm)) return;
 		if (
 			action === 'rollback' &&
-			((system ? portfolioConfirm !== system : !confirming) ||
+			((target ? portfolioConfirm !== target || !portfolioRollbackPreview(target) : !confirming) ||
 				prior?.index?.previous_generation == null ||
 				prior.index.status === 'source_unavailable')
 		)
@@ -202,6 +207,7 @@
 		const signal = operation.signal;
 		if (!isCurrent(signal)) return;
 		busy = true;
+		pendingPortfolio = !!target;
 		failed = false;
 		try {
 			if (action && prior?.index) {
@@ -272,15 +278,30 @@
 			if (denied(error)) {
 				clear();
 				onDenied();
-			} else failed = true;
+			} else {
+				portfolioNotice = undefined;
+				failed = true;
+			}
 		} finally {
-			if (!signal.aborted) busy = false;
+			if (!signal.aborted) {
+				busy = false;
+				pendingPortfolio = false;
+			}
 		}
 	}
 
 	onMount(() => {
 		sessionToken = localStorage.token;
 		const visibility = () => (document.hidden ? clear() : void refresh());
+		const restore = (event: PageTransitionEvent) => {
+			if (event.persisted && !snapshot) void refresh();
+		};
+		const checkSession = () => {
+			if (localStorage.token !== sessionToken) {
+				clear();
+				onDenied();
+			}
+		};
 		const tokenChanged = (event: StorageEvent) => {
 			if (!event.key || event.key === 'token') {
 				clear();
@@ -288,6 +309,11 @@
 			}
 		};
 		document.addEventListener('visibilitychange', visibility);
+		window.addEventListener('pagehide', clear);
+		window.addEventListener('pageshow', restore);
+		window.addEventListener('focus', checkSession);
+		// Same-tab account changes do not dispatch storage events.
+		const sessionCheck = window.setInterval(checkSession, 1000);
 		window.addEventListener('blur', clearOperations);
 		window.addEventListener('storage', tokenChanged);
 		const interval = window.setInterval(() => {
@@ -297,6 +323,10 @@
 		return () => {
 			clear();
 			document.removeEventListener('visibilitychange', visibility);
+			window.removeEventListener('pagehide', clear);
+			window.removeEventListener('pageshow', restore);
+			window.removeEventListener('focus', checkSession);
+			window.clearInterval(sessionCheck);
 			window.removeEventListener('blur', clearOperations);
 			window.removeEventListener('storage', tokenChanged);
 			window.clearInterval(interval);
@@ -313,16 +343,12 @@
 		</button>
 	</header>
 	{#if message}<p role="status" data-office-receipt={receipt}>{$i18n.t(message)}</p>{/if}
+	{#if pendingPortfolio}
+		<p role="status" class={secondary}>
+			{$i18n.t('Updating the historical index and checking access…')}
+		</p>
+	{/if}
 	{#if failed}
-		{#if portfolioNotice}
-			<p
-				role="status"
-				data-portfolio-message={portfolioNotice.system}
-				data-portfolio-result={portfolioNotice.outcome}
-			>
-				{systems[portfolioNotice.system]} · {$i18n.t(portfolioNotice.label)}
-			</p>
-		{/if}
 		<p role="alert" class="text-red-600 dark:text-red-400">
 			{$i18n.t(
 				receipt
@@ -776,13 +802,14 @@
 					{#each snapshot.reviewed_systems as row (row.system)}
 						{#if row.index && row.permissions}
 							{@const portfolio = row.index}
-							{@const confirm = portfolioConfirm === row.system}
+							{@const preview =
+								portfolioConfirm === row ? portfolioRollbackPreview(row) : undefined}
 							<details
 								data-office-portfolio={row.system}
 								data-portfolio-index={portfolio.status}
 								bind:open={expanded[row.system]}
 								on:toggle={(event) => {
-									if (!event.currentTarget.open && portfolioConfirm === row.system)
+									if (!event.currentTarget.open && portfolioConfirm === row)
 										portfolioConfirm = undefined;
 								}}
 								class="min-w-0 break-words rounded-xl border border-gray-100 px-3 dark:border-gray-800"
@@ -826,8 +853,13 @@
 										{#if portfolio.automation}
 											<span>{$i18n.t(automationLabels[portfolio.automation])}</span>
 										{/if}
+										{#if portfolio.failures}
+											<span>{$i18n.t('Failed attempts')} {number.format(portfolio.failures)}</span>
+										{/if}
 										{#if portfolio.next_check}
-											<span>{$i18n.t('Next check')} {date.format(portfolio.next_check * 1000)}</span
+											<span
+												>{$i18n.t(portfolio.automation === 'retry' ? 'Next retry' : 'Next check')}
+												{date.format(portfolio.next_check * 1000)}</span
 											>
 										{/if}
 									</div>
@@ -863,7 +895,7 @@
 												data-portfolio-action="sync"
 												class="{button} max-w-full"
 												disabled={confirming || !!portfolioConfirm}
-												on:click={() => refresh('sync', row.system)}
+												on:click={() => refresh('sync', row)}
 											>
 												{$i18n.t(
 													portfolio.paused
@@ -878,23 +910,42 @@
 												data-portfolio-action="rollback"
 												class="{button} max-w-full"
 												disabled={confirming || !!portfolioConfirm}
-												on:click={() => (portfolioConfirm = row.system)}
+												on:click={() => (portfolioConfirm = row)}
 											>
 												{$i18n.t('Roll back historical index')}
 											</button>
 										{/if}
 									</div>
-									{#if confirm && row.permissions.rollback && portfolio.previous_generation != null}
-										<div class="space-y-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-850">
+									{#if preview}
+										<div
+											class="min-w-0 space-y-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-850"
+											data-portfolio-from={preview.from}
+											data-portfolio-to={preview.to}
+										>
 											<p class="font-medium">
 												{$i18n.t(
 													'Restore the {{system}} historical index from generation {{generation}}?',
 													{
 														system: systems[row.system],
-														generation: portfolio.previous_generation
+														generation: preview.to
 													}
 												)}
 											</p>
+											<p class="break-words">
+												{$i18n.t('Current generation {{current}} · Restore from {{target}}', {
+													current: preview.from,
+													target: preview.to
+												})}
+											</p>
+											<p class={secondary}>{$i18n.t('Source review date')} {preview.date}</p>
+											<div
+												class="flex flex-wrap gap-x-3 gap-y-1 tabular-nums"
+												data-portfolio-preview
+											>
+												<span>{$i18n.t('Added')} {number.format(preview.added)}</span>
+												<span>{$i18n.t('Changed')} {number.format(preview.changed)}</span>
+												<span>{$i18n.t('Removed')} {number.format(preview.removed)}</span>
+											</div>
 											<p class={secondary}>
 												{$i18n.t(
 													'Restoring the index pauses automatic sync until the next successful manual sync.'
@@ -912,7 +963,7 @@
 													type="button"
 													data-portfolio-action="confirm"
 													class="{button} max-w-full text-red-600 dark:text-red-400"
-													on:click={() => refresh('rollback', row.system)}
+													on:click={() => refresh('rollback', row)}
 													>{$i18n.t('Confirm historical rollback')}</button
 												>
 											</div>

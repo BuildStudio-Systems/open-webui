@@ -3535,6 +3535,8 @@
   "Historical release": "历史版本",
   "Source unverified": "来源待核验",
   "Other system sources": "其他系统的来源",
+  "Current generation {{current}} · Restore from {{target}}": "当前第 {{current}} 代 · 从第 {{target}} 代恢复",
+  "Updating the historical index and checking access…": "正在更新历史索引并复核权限…",
   "Historical index": "历史索引",
   "Source review date": "来源核验日期",
   "Historical index damaged. Rollback disabled.": "历史索引损坏，已禁用回退。",

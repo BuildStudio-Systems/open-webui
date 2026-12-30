@@ -3523,6 +3523,8 @@
   "Historical release": "Historical release",
   "Source unverified": "Source unverified",
   "Other system sources": "Other system sources",
+  "Current generation {{current}} · Restore from {{target}}": "Current generation {{current}} · Restore from {{target}}",
+  "Updating the historical index and checking access…": "Updating the historical index and checking access…",
   "Historical index": "Historical index",
   "Source review date": "Source review date",
   "Historical index damaged. Rollback disabled.": "Historical index damaged. Rollback disabled.",

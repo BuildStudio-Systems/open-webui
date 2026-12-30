@@ -5,6 +5,7 @@ import {
 	officeDeploymentState,
 	officeOperationsRemaining,
 	officeReviewDate,
+	portfolioRollbackPreview,
 	updateOfficeCatalog,
 	hasOfficeNavigation,
 	locateOfficePage
@@ -208,6 +209,52 @@ describe('Historical indexes with independent privileges', () => {
 		await expect(load({}, { ...access, portfolio: false })).rejects.toMatchObject({ status: 403 });
 	});
 
+	it.each(['share', 'order', 'slot', 'web'] as const)(
+		'binds %s rollback to the verified head and inverse change',
+		async (system) => {
+			const head = { ...current, added: 9, removed: 2, changed: 1 };
+			setup({
+				...overview,
+				access,
+				reviewed_systems: [
+					{
+						...row,
+						system,
+						index: { ...index, added: 9, removed: 2, changed: 1, history: [head, previous] }
+					}
+				]
+			});
+			const result = await getOfficeCatalog('test-session');
+			expect(portfolioRollbackPreview(result.reviewed_systems![0])).toEqual({
+				system,
+				from: 2,
+				to: 1,
+				date: '2026-12-29',
+				added: 2,
+				changed: 1,
+				removed: 9
+			});
+		}
+	);
+
+	it.each([
+		{ history: undefined },
+		{ updated_at: index.updated_at - 1 },
+		{ added: 30 },
+		{ changed: 1 },
+		{ removed: 1 },
+		{ previous_generation: null }
+	])('hides rollback for missing or conflicting historical evidence', async (patch) => {
+		const result = await load({
+			index: { ...index, ...patch },
+			permissions: { sync: true, rollback: true }
+		});
+		const item = result.reviewed_systems![0];
+		expect(item.permissions).toEqual({ sync: true, rollback: false });
+		expect(portfolioRollbackPreview(item)).toBeUndefined();
+		expect(result.reviewed_systems![1].permissions?.rollback).toBe(true);
+	});
+
 	it.each([
 		{ index: undefined },
 		{ permissions: undefined },
@@ -277,7 +324,8 @@ describe('Historical indexes with independent privileges', () => {
 				expect(url).toBe(`/api/v1/there/office/catalog/${system}/${action}`);
 				expect(options.headers.get('Authorization')).toBe('Bearer test-session');
 				expect(options.headers.get('Idempotency-Key')).toBe(key);
-				expect(options.signal).toBe(signal);
+				expect(options.signal).toBeInstanceOf(AbortSignal);
+				expect(options.signal.aborted).toBe(false);
 				expect(options.method).toBe('POST');
 				expect(options.redirect).toBe('error');
 				expect(JSON.parse(options.body)).toEqual({ expected_generation: 2 });
@@ -306,6 +354,73 @@ describe('Historical indexes with independent privileges', () => {
 			expect(mock).toHaveBeenCalledOnce();
 		}
 	);
+});
+
+describe('Bounded catalog reads and writes', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	function stalledRequest() {
+		const pending = vi.fn().mockImplementation(
+			(_url: string, init: RequestInit) =>
+				new Promise((_, reject) => {
+					init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+				})
+		);
+		vi.stubGlobal('fetch', pending);
+		return pending;
+	}
+
+	it.each(['read', 'sync', 'rollback'] as const)(
+		'cancels %s when the parent page goes away',
+		async (action) => {
+			const parent = new AbortController();
+			const mock = stalledRequest();
+			const request =
+				action === 'read'
+					? getOfficeCatalog('test', parent.signal)
+					: updateOfficeCatalog('test', action, 2, 'once', parent.signal, 'order');
+			const pending = expect(request).rejects.toMatchObject({ name: 'AbortError' });
+			parent.abort();
+			await pending;
+			expect(mock).toHaveBeenCalledOnce();
+			expect(mock.mock.calls[0][1].signal.aborted).toBe(true);
+		}
+	);
+
+	it.each(['read', 'sync', 'rollback'] as const)(
+		'bounds %s without replaying a write or blocking readback',
+		async (action) => {
+			vi.useFakeTimers();
+			const parent = new AbortController();
+			const mock = stalledRequest();
+			const request =
+				action === 'read'
+					? getOfficeCatalog('test', parent.signal)
+					: updateOfficeCatalog('test', action, 2, 'once', parent.signal, 'slot');
+			const pending = expect(request).rejects.toMatchObject({ name: 'AbortError' });
+			await vi.advanceTimersByTimeAsync(action === 'read' ? 14999 : 29999);
+			expect(mock.mock.calls[0][1].signal.aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			await pending;
+			expect(parent.signal.aborted).toBe(false);
+			expect(mock).toHaveBeenCalledOnce();
+			setup(overview);
+			expect(await getOfficeCatalog('test', parent.signal)).toEqual(overview);
+			expect(vi.getTimerCount()).toBe(0);
+		}
+	);
+
+	it('never sends a write from a closed page', async () => {
+		const parent = new AbortController();
+		parent.abort();
+		const mock = stalledRequest();
+		await expect(
+			updateOfficeCatalog('test', 'sync', 0, 'once', parent.signal, 'web')
+		).rejects.toMatchObject({ name: 'AbortError' });
+		expect(mock).not.toHaveBeenCalled();
+	});
 });
 
 describe('Systems and Monitor read-only snapshot', () => {
@@ -852,7 +967,8 @@ describe('THERE business catalog', () => {
 		expect(url).toBe('/api/v1/there/office/catalog');
 		expect(options.redirect).toBe('error');
 		expect(options.cache).toBe('no-store');
-		expect(options.signal).toBe(signal);
+		expect(options.signal).toBeInstanceOf(AbortSignal);
+		expect(options.signal.aborted).toBe(false);
 		expect(options.headers.get('Authorization')).toBe('Bearer test-session');
 	});
 

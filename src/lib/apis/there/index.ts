@@ -536,6 +536,41 @@ export function hasOfficeReviewSource(row: OfficeReviewedSystem) {
 	);
 }
 
+// The destination is always the immediate predecessor of the observed head.
+// A rollback creates a new generation and reverses the current generation's delta.
+export function portfolioRollbackPreview(row: OfficeReviewedSystem) {
+	const index = row.index;
+	const [head, target] = index?.history ?? [];
+	if (
+		!index ||
+		!row.permissions?.rollback ||
+		!hasOfficeReviewSource(row) ||
+		index.status === 'damaged' ||
+		index.status === 'empty' ||
+		!head ||
+		!target ||
+		head.generation !== index.generation ||
+		target.generation !== index.previous_generation ||
+		target.generation !== head.generation - 1 ||
+		head.updated_at !== index.updated_at ||
+		head.added !== index.added ||
+		head.changed !== index.changed ||
+		head.removed !== index.removed
+	)
+		return;
+	const date = officeReviewDate(target.version);
+	if (!date) return;
+	return {
+		system: row.system,
+		from: head.generation,
+		to: target.generation,
+		date,
+		added: head.removed,
+		changed: head.changed,
+		removed: head.added
+	};
+}
+
 // A historical summary can be displayed without any permission to maintain its index.
 // Drop incomplete or malformed index pairs locally. Do not borrow Finance's grants.
 function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) {
@@ -557,12 +592,7 @@ function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) 
 	const available = hasOfficeReviewSource(row);
 	row.permissions = {
 		sync: available && permissions.sync,
-		rollback:
-			available &&
-			permissions.rollback &&
-			index.status !== 'damaged' &&
-			index.status !== 'empty' &&
-			index.previous_generation !== null
+		rollback: !!portfolioRollbackPreview(row)
 	};
 }
 
@@ -653,8 +683,27 @@ export function officeDeploymentState(
 		: { status: 'expired_attestation', remaining: 0 };
 }
 
+// A timed out POST remains indeterminate. Never automatically repeat a write.
+// Keep the parent signal alive so the component can do a separate, bounded GET.
+async function catalogRequest<T>(token: string, path: string, init: RequestInit) {
+	const parent = init.signal;
+	if (parent?.aborted) throw parent.reason;
+	const controller = new AbortController();
+	const cancel = () => controller.abort();
+	parent?.addEventListener('abort', cancel, { once: true });
+	const timer = setTimeout(cancel, init.method === 'POST' ? 30000 : 15000);
+	try {
+		const result = await request<T>(token, path, { ...init, signal: controller.signal });
+		controller.signal.throwIfAborted();
+		return result;
+	} finally {
+		clearTimeout(timer);
+		parent?.removeEventListener('abort', cancel);
+	}
+}
+
 export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
-	const result = await request<OfficeCatalog>(token, '/office/catalog', {
+	const result = await catalogRequest<OfficeCatalog>(token, '/office/catalog', {
 		signal,
 		redirect: 'error'
 	});
@@ -716,7 +765,7 @@ export const updateOfficeCatalog = async (
 		throw new ThereRequestError(409, 'Invalid generation');
 	}
 	const target = system ? `${system}/${action}` : action;
-	const result = await request<OfficeUpdateReceipt>(token, `/office/catalog/${target}`, {
+	const result = await catalogRequest<OfficeUpdateReceipt>(token, `/office/catalog/${target}`, {
 		method: 'POST',
 		redirect: 'error',
 		headers: intentHeaders(key),

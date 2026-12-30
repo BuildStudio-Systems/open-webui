@@ -235,6 +235,7 @@ async def describe(db, source, *, offline=False):
             status = 'damaged'
     rollback_eligible = (
         not offline and status != 'damaged' and len(versions) > 1
+        and versions[0].digest != versions[1].digest
         and same_release(versions[1], source) and same_release(versions[0], source)
     )
     if rollback_eligible:
@@ -363,6 +364,8 @@ async def _prepare(db, system, source, current, rollback):
         if current.generation <= 1:
             raise Conflict()
         previous = recent_versions[1]
+        if previous.digest == recent_versions[0].digest:
+            raise SourceFailure('invalid_rollback_pair')
         if not same_release(previous, source) or not same_release(recent_versions[0], source):
             raise Conflict()
         manifest = previous.manifest

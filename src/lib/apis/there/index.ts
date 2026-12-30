@@ -272,6 +272,7 @@ export type OfficeReviewedSystem = {
 	release: string | null;
 	observed_date: string | null;
 	published_records: number;
+	historical_links?: number;
 	pending_records: number;
 	version_difference: 'unverified';
 	locatable: false;
@@ -594,6 +595,8 @@ export function portfolioRollbackPreview(row: OfficeReviewedSystem) {
 // Drop incomplete or malformed index pairs locally. Do not borrow Finance's grants.
 function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) {
 	const { index, permissions } = row;
+	const links = row.historical_links;
+	delete row.historical_links;
 	if (index === undefined && permissions === undefined) return;
 	if (
 		portfolio !== true ||
@@ -609,6 +612,18 @@ function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) 
 		return;
 	}
 	const available = hasOfficeReviewSource(row);
+	if (
+		available &&
+		typeof links === 'number' &&
+		Number.isSafeInteger(links) &&
+		links > 0 &&
+		links <= row.published_records &&
+		index.status === 'ready' &&
+		index.history?.[0]?.matches_source === true &&
+		officeReviewDate(index.history[0].version) === row.observed_date
+	) {
+		row.historical_links = links;
+	}
 	row.permissions = {
 		sync: available && permissions.sync,
 		rollback: !!portfolioRollbackPreview(row)

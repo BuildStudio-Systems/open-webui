@@ -3505,6 +3505,7 @@
   "Reviewed page-to-API links": "已核对的页面与接口关联",
   "Records without a reviewed link": "还有 {{remaining}} 条记录未核对关联。",
   "Reviewing a link does not enable API access.": "核对关联不会开通接口权限。",
+  "Verified historical relationships": "该历史索引已核对 {{total}} 条功能关联。",
   "Index generation": "索引代次",
   "Last updated": "最近更新",
   "Changes since generation {{generation}}": "相对第 {{generation}} 代的变更",

@@ -882,6 +882,13 @@
 													: indexLabels[portfolio.status]
 										)}
 									</p>
+									{#if row.historical_links}
+										<p class={secondary} data-portfolio-links={row.system}>
+											{$i18n.t('Verified historical relationships', {
+												total: number.format(row.historical_links)
+											})}
+										</p>
+									{/if}
 									<div class="{secondary} flex flex-wrap gap-x-3 gap-y-1">
 										{#if portfolio.updated_at}
 											<span

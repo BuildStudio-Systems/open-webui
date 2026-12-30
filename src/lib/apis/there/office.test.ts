@@ -24,7 +24,7 @@ const source = {
 	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
 	navigation_candidates: 90,
 	held: 1140,
-	reviewed_held_relations: 100,
+	reviewed_held_relations: 122,
 	executable: 0
 };
 
@@ -214,6 +214,25 @@ describe('Historical indexes with independent privileges', () => {
 		const catalog = await getOfficeCatalog('test-session');
 		expect(catalog.reviewed_systems).toEqual([historical]);
 		await expect(load({}, { ...access, portfolio: false })).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('retains relationship counts only for the same reviewed edition', async () => {
+		const payload = await load({ historical_links: 1 });
+		expect(payload.reviewed_systems![0].historical_links).toBe(1);
+		expect(payload.reviewed_systems![1].historical_links).toBeUndefined();
+	});
+
+	it.each([
+		{ historical_links: 2 },
+		{ historical_links: -1 },
+		{ historical_links: true },
+		{ historical_links: '1' },
+		{ historical_links: 1.1 },
+		{ historical_links: 1, index: { ...index, status: 'stale' } },
+		{ historical_links: 1, observed_date: '2026-12-28' },
+		{ historical_links: 1, index: { ...index, history: [{ ...current, matches_source: false }, previous] } }
+	])('hides a stale or inconsistent relationship summary %#', async (patch) => {
+		expect((await load(patch)).reviewed_systems![0].historical_links).toBeUndefined();
 	});
 
 	it.each(['share', 'order', 'slot', 'web'] as const)(

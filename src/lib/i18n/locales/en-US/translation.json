@@ -3493,6 +3493,7 @@
   "Reviewed page-to-API links": "Reviewed page-to-API links",
   "Records without a reviewed link": "{{remaining}} records still need a link review.",
   "Reviewing a link does not enable API access.": "Reviewing a link does not enable API access.",
+  "Verified historical relationships": "This historical index contains {{total}} verified links between features.",
   "Index generation": "Index generation",
   "Last updated": "Last updated",
   "Changes since generation {{generation}}": "Changes since generation {{generation}}",

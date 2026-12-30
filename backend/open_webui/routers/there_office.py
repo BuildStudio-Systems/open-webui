@@ -74,7 +74,9 @@ async def grants(db, subject, *, lock=False):
         ]),
     )
     if lock:
-        query = query.with_for_update(read=True)
+        # A grant under review defers only its own scheduled update. Human
+        # requests retain the blocking check. A skipped row grants nothing.
+        query = query.with_for_update(read=True, skip_locked=subject == AUTOMATIC)
     return set((await db.execute(query)).tuples())
 
 

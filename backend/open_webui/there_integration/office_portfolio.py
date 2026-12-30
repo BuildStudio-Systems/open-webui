@@ -23,6 +23,7 @@ def load(system, rows=None):
 
 def _verified_sources(source):
     from integrations.knowledge_catalog.portfolio import checked_summaries
+    from integrations.knowledge_catalog.portfolio_relations import historical_relation_count
 
     rows = checked_summaries(source.reviewed_systems())
     verified = {}
@@ -32,7 +33,14 @@ def _verified_sources(source):
         except (ValueError, OSError, index.SourceFailure):
             continue
     # No row obtained from an unverified summary may reach the projection.
-    return [row for row in rows if row['system'] in verified], verified
+    projected = []
+    for row in rows:
+        system = row['system']
+        if system not in verified:
+            continue
+        count = historical_relation_count(system, row['release'], verified[system].digest)
+        projected.append((row, count))
+    return projected, verified
 
 
 async def prepare(db, source):
@@ -49,7 +57,14 @@ async def prepare(db, source):
         except index.SourceFailure:
             # Invalid history does not prevent other systems from being reviewed.
             continue
-    return [(row, observations.get(row['system'])) for row in rows]
+    reviewed = []
+    for row, count in rows:
+        observation = observations.get(row['system'])
+        # After a rollback, never project relationships from the newer edition.
+        if observation is not None and observation[1]['status'] == 'ready' and count:
+            row = {**row, 'historical_links': count}
+        reviewed.append((row, observation))
+    return reviewed
 
 
 def project(reviewed, rights, automatic, now):

@@ -34,6 +34,12 @@
 		pending_review: 'Pending review',
 		unverified: 'Source unverified'
 	};
+	const automationLabels = {
+		off: 'Automatic sync off',
+		paused: 'Automatic sync paused',
+		scheduled: 'Automatic sync scheduled',
+		retry: 'Automatic sync retry scheduled'
+	};
 	const systems = { share: 'Share', order: 'Order', slot: 'Slot', web: 'Web' };
 	const channels = { web: 'Web', api: 'API', protocol: 'Protocols', action: 'Actions' };
 	const button =
@@ -43,6 +49,7 @@
 	let sessionToken: string;
 	let busy = false;
 	let confirming = false;
+	let showHistory = false;
 	let message = '';
 	let failed = false;
 	let operation: AbortController | undefined;
@@ -220,7 +227,24 @@
 					<span class="text-xs font-medium">{$i18n.t(indexLabels[index.status])}</span>
 				{/if}
 			</header>
-			{#if index.paused}
+			{#if index.automation}
+				<div
+					class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-gray-50 px-3 py-2 dark:bg-gray-850"
+					data-office-automation={index.automation}
+				>
+					<span class="font-medium">{$i18n.t(automationLabels[index.automation])}</span>
+					{#if index.next_check != null}
+						<span class={secondary}>
+							{$i18n.t(index.automation === 'retry' ? 'Next retry' : 'Next check')} ·
+							<time
+								data-office-next-check
+								datetime={new Date(index.next_check * 1000).toISOString()}
+								>{date.format(index.next_check * 1000)}</time
+							>
+						</span>
+					{/if}
+				</div>
+			{:else if index.paused}
 				<p class="text-amber-700 dark:text-amber-300">{$i18n.t('Automatic sync paused')}</p>
 			{/if}
 			<dl class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -248,13 +272,55 @@
 						<dd>{number.format(index.failures)}</dd>
 					</div>
 				{/if}
-				{#if index.retry_at}
+				{#if !index.automation && index.retry_at}
 					<div>
 						<dt class={secondary}>{$i18n.t('Next retry')}</dt>
 						<dd>{date.format(index.retry_at * 1000)}</dd>
 					</div>
 				{/if}
 			</dl>
+			{#if index.history}
+				<details data-office-history bind:open={showHistory} class="min-w-0 break-words">
+					<summary class="cursor-pointer select-none py-1 font-medium">
+						{$i18n.t('Index history')}
+					</summary>
+					{#if index.history.length}
+						<ol class="divide-y divide-gray-100 dark:divide-gray-800">
+							{#each index.history as entry (entry.generation)}
+								<li class="space-y-1 py-3" data-generation={entry.generation}>
+									<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+										<span class="font-medium">
+											{$i18n.t('Index generation')}
+											{entry.generation} · Finance {entry.version}
+										</span>
+										<time
+											class={secondary}
+											datetime={new Date(entry.updated_at * 1000).toISOString()}
+											>{date.format(entry.updated_at * 1000)}</time
+										>
+									</div>
+									<div class="flex flex-wrap gap-x-4 tabular-nums">
+										<span>{$i18n.t('Added')} {number.format(entry.added)}</span>
+										<span>{$i18n.t('Changed')} {number.format(entry.changed)}</span>
+										<span>{$i18n.t('Removed')} {number.format(entry.removed)}</span>
+									</div>
+									{#if index.status !== 'source_unavailable'}
+										<p class={secondary} data-source-match={String(entry.matches_source)}>
+											{$i18n.t(
+												entry.matches_source
+													? 'Matches the verified local source'
+													: 'Differs from the verified local source'
+											)}
+										</p>
+									{/if}
+								</li>
+							{/each}
+						</ol>
+					{:else}
+						<p class={secondary}>{$i18n.t('No index history yet')}</p>
+					{/if}
+				</details>
+			{/if}
 			<div
 				class="flex flex-wrap items-center gap-2 border-t border-gray-100 pt-3 dark:border-gray-800"
 			>
@@ -301,39 +367,65 @@
 				</div>
 			{/if}
 		</article>
-		{#if snapshot.retrieval}
-			{@const retrieval = snapshot.retrieval}
-			<section class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
-				<header class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-base font-semibold">{$i18n.t('Local hybrid search test')}</h3>
-					<time class={secondary} datetime={retrieval.measured_on}>{retrieval.measured_on}</time>
-				</header>
-				<p class={secondary}>
-					{$i18n.t(
-						'Finance {{version}} with simulated permissions, {{cases}} questions and {{samples}} local runs.',
-						{
-							version: retrieval.version,
-							cases: number.format(retrieval.cases),
-							samples: number.format(retrieval.samples)
-						}
-					)}
-				</p>
-				<dl class="grid grid-cols-3 gap-2 break-words tabular-nums">
-					<div>
-						<dt class={secondary}>Top-1</dt>
-						<dd>{number.format(retrieval.top1)}/{number.format(retrieval.samples)}</dd>
-					</div>
-					<div>
-						<dt class={secondary}>Top-3</dt>
-						<dd>{number.format(retrieval.top3)}/{number.format(retrieval.samples)}</dd>
-					</div>
-					<div>
-						<dt class={secondary}>p95</dt>
-						<dd>{number.format(retrieval.p95_ms)} ms</dd>
-					</div>
-				</dl>
-			</section>
-		{/if}
+		{#each [snapshot.retrieval, snapshot.validation] as metric}
+			{#if metric}
+				{@const validation = metric.scope === 'isolated_validation'}
+				{@const denominator = number.format(validation ? metric.cases : metric.samples)}
+				<section
+					data-office-metric={validation ? 'validation' : 'regression'}
+					class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
+				>
+					<header class="flex flex-wrap items-center justify-between gap-2">
+						<h3 class="text-base font-semibold">
+							{#if validation}
+								{$i18n.t('Independent hybrid search validation')}
+							{:else}
+								{$i18n.t('Local hybrid search test')} · {$i18n.t('Regression examples')}
+							{/if}
+						</h3>
+						<time class={secondary} datetime={metric.measured_on}>{metric.measured_on}</time>
+					</header>
+					<p class={secondary}>
+						{#if validation}
+							{$i18n.t(
+								'Finance {{version}} · Independent synthetic questions across 15 pages with simulated permissions. This is a local test outside production.',
+								{ version: metric.version }
+							)}
+							{$i18n.t(
+								'Hits are counted over {{cases}} questions. p95 is measured over {{samples}} runs.',
+								{
+									cases: number.format(metric.cases),
+									samples: number.format(metric.samples)
+								}
+							)}
+						{:else}
+							{$i18n.t(
+								'Finance {{version}} with simulated permissions, {{cases}} questions and {{samples}} local runs.',
+								{
+									version: metric.version,
+									cases: number.format(metric.cases),
+									samples: number.format(metric.samples)
+								}
+							)}
+						{/if}
+					</p>
+					<dl class="grid grid-cols-3 gap-2 break-words tabular-nums">
+						<div>
+							<dt class={secondary}>Top-1</dt>
+							<dd>{number.format(metric.top1)}/{denominator}</dd>
+						</div>
+						<div>
+							<dt class={secondary}>Top-3</dt>
+							<dd>{number.format(metric.top3)}/{denominator}</dd>
+						</div>
+						<div>
+							<dt class={secondary}>p95</dt>
+							<dd>{number.format(metric.p95_ms)} ms</dd>
+						</div>
+					</dl>
+				</section>
+			{/if}
+		{/each}
 		{#if snapshot.candidate_source_status === 'unavailable' && index.status !== 'source_unavailable'}
 			<p
 				role="status"

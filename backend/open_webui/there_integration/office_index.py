@@ -58,9 +58,21 @@ def edition_digest(system, version, revision, registry, manifest):
     )
 
 
+def difference(before, after):
+    return {
+        'added': len(after.keys() - before.keys()),
+        'removed': len(before.keys() - after.keys()),
+        'changed': sum(after[key] != before[key] for key in before.keys() & after.keys()),
+    }
+
+
 def validate(row):
     if (
-        type(row.manifest) is not dict
+        type(row.version) is not str
+        or not re.fullmatch(r'[0-9]{1,12}', row.version)
+        or type(row.updated_at) is not int
+        or not 0 < row.updated_at <= 253402300799
+        or type(row.manifest) is not dict
         or not 0 < len(row.manifest) <= 10000
         or any(
             not key or len(key) > 256 or type(value) is not str or not re.fullmatch('[a-f0-9]{64}', value)
@@ -88,16 +100,49 @@ async def snapshot(db, system, generation, *, lock=False):
     return row
 
 
-async def state(db, system):
-    value = (await db.execute(sa.select(head).where(head.c.system == system))).one_or_none()
+async def state(db, system, *, lock=False):
+    query = sa.select(head).where(head.c.system == system)
+    if lock:
+        query = query.with_for_update(read=True)
+    value = (await db.execute(query)).one_or_none()
     if value is None:
         raise SourceFailure('missing_head')
+    if (
+        not 0 <= value.generation <= 9007199254740991
+        or not 0 <= value.next_check <= 253402300799
+        or value.failures < 0
+        or (value.retry_at is not None and not 0 < value.retry_at <= 253402300799)
+        or (value.failures > 0) != (value.retry_at is not None)
+    ):
+        raise SourceFailure('invalid_head')
     return value
 
 
-async def describe(db, source):
-    current = await state(db, source.system)
-    version = await snapshot(db, source.system, current.generation)
+async def recent(db, system, generation):
+    """Fetch one extra manifest to verify the oldest visible difference."""
+    if not generation:
+        return []
+    rows = (await db.execute(
+        sa.select(editions)
+        .where(editions.c.system == system, editions.c.generation.between(max(1, generation - 5), generation))
+        .order_by(editions.c.generation.desc())
+        .with_for_update(read=True)
+    )).all()
+    if len(rows) != min(generation, 6):
+        raise SourceFailure('missing_history')
+    for row in rows:
+        validate(row)
+    for offset, row in enumerate(rows[:5]):
+        before = rows[offset + 1].manifest if row.generation > 1 else {}
+        if row.delta != difference(before, row.manifest):
+            raise SourceFailure('invalid_difference')
+    return rows[:5]
+
+
+async def describe(db, source, *, offline=False):
+    current = await state(db, source.system, lock=True)
+    versions = await recent(db, source.system, current.generation)
+    version = versions[0] if versions else None
     status = 'empty'
     if current.failures:
         status = 'failed'
@@ -109,15 +154,39 @@ async def describe(db, source):
         except SourceFailure:
             status = 'damaged'
     return {
-        'status': status,
+        'status': 'source_unavailable' if offline else status,
         'generation': current.generation,
         'previous_generation': current.generation - 1 if current.generation > 1 else None,
         'updated_at': version.updated_at if version else None,
         'retry_at': None if current.paused else current.retry_at,
         'failures': current.failures,
         'paused': current.paused,
+        'next_check': current.next_check,
+        'history': [
+            {
+                'generation': row.generation,
+                'version': row.version,
+                'updated_at': row.updated_at,
+                'matches_source': not offline and row.digest == source.digest,
+                **row.delta,
+            }
+            for row in versions
+        ],
         **(version.delta if version else {'added': 0, 'changed': 0, 'removed': 0}),
     }
+
+
+def schedule(details, enabled, now):
+    """Project due times, never promise that a worker completed the check."""
+    if details['paused'] or not enabled:
+        details['automation'] = 'paused' if details['paused'] else 'off'
+        details['next_check'] = details['retry_at'] = None
+    elif details['retry_at'] is not None:
+        details['automation'] = 'retry'
+        details['next_check'] = details['retry_at']
+    else:
+        details['automation'] = 'scheduled'
+        details['next_check'] = details['next_check'] or now
 
 
 async def _existing(db, system, manifest, *, lock=False):
@@ -172,10 +241,13 @@ async def _ingest(db, system, source):
 
 
 async def _prepare(db, system, source, current, rollback):
+    if type(source.version) is not str or not re.fullmatch(r'[0-9]{1,12}', source.version):
+        raise SourceFailure('invalid_source_version')
+    recent_versions = await recent(db, system, current.generation)
     if rollback:
         if current.generation <= 1:
             raise Conflict()
-        previous = await snapshot(db, system, current.generation - 1)
+        previous = recent_versions[1]
         if (previous.version, previous.revision, previous.registry) != (
             source.version,
             source.revision,
@@ -188,15 +260,11 @@ async def _prepare(db, system, source, current, rollback):
     else:
         manifest = await _ingest(db, system, source)
         digest = source.digest
-    old = await snapshot(db, system, current.generation)
+    old = recent_versions[0] if recent_versions else None
     if old and old.digest == digest:
         return current.generation
     before = old.manifest if old else {}
-    delta = {
-        'added': len(manifest.keys() - before.keys()),
-        'removed': len(before.keys() - manifest.keys()),
-        'changed': sum(manifest[key] != before[key] for key in before.keys() & manifest.keys()),
-    }
+    delta = difference(before, manifest)
     generation = current.generation + 1
     await db.execute(
         sa.insert(editions).values(

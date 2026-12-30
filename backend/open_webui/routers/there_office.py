@@ -210,14 +210,6 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             except (OSError, ValueError):
                 edition, projection = source.last_inventory()
                 offline = True
-            details = await index.describe(db, edition)
-            if offline:
-                details['status'] = 'source_unavailable'
-            if details['retry_at'] and (
-                not getattr(request.app.state, 'office_automatic', False)
-                or ('finance.sync', 'write') not in await grants(db, AUTOMATIC)
-            ):
-                details['retry_at'] = None
             extra = ('portfolio.inventory', 'read')
             reviewed = []
             if extra in initial:
@@ -225,10 +217,16 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                     reviewed = await asyncio.to_thread(source.reviewed_systems)
                 except (OSError, ValueError):
                     reviewed = []
+            details = await index.describe(db, edition, offline=offline)
             rights = await authorized(request, user, db, lock=True)
             if extra in initial and extra in rights and reviewed:
                 projection['reviewed_systems'] = reviewed
             now = int(time.time())
+            enabled = (
+                getattr(request.app.state, 'office_automatic', False) is True
+                and ('finance.sync', 'write') in await grants(db, AUTOMATIC, lock=True)
+            )
+            index.schedule(details, enabled, now)
             db.add(
                 ThereOperation(
                     id=str(uuid4()),
@@ -342,6 +340,11 @@ async def catalog_lifespan(app):
         if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
             app.state.office_automatic = True
             task = asyncio.create_task(synchronize(app.state.office_source))
+
+            def stopped(_task):
+                app.state.office_automatic = False
+
+            task.add_done_callback(stopped)
     try:
         yield
     finally:

@@ -286,6 +286,30 @@ const indexStatuses = [
 	'damaged'
 ] as const;
 
+type OfficeIndexGeneration = {
+	generation: number;
+	version: string;
+	updated_at: number;
+	added: number;
+	changed: number;
+	removed: number;
+	matches_source: boolean;
+};
+
+type OfficeAutomation =
+	| { automation?: undefined; next_check?: undefined }
+	| { automation: 'off' | 'paused'; next_check: null }
+	| { automation: 'scheduled' | 'retry'; next_check: number };
+
+type OfficeSearchMetrics = {
+	version: '576';
+	method: 'hybrid';
+	top1: number;
+	top3: number;
+	p95_ms: number;
+	measured_on: string;
+};
+
 export type OfficeCatalog = {
 	status: 'ok';
 	system: 'finance';
@@ -301,18 +325,17 @@ export type OfficeCatalog = {
 	candidate_source_status?: 'verified' | 'absent' | 'unavailable';
 	candidate_catalogs: OfficeCatalogInventory[];
 	reviewed_systems?: OfficeReviewedSystem[];
-	retrieval?: {
+	retrieval?: OfficeSearchMetrics & {
 		scope: 'isolated_fixture';
-		version: '576';
-		method: 'hybrid';
 		cases: number;
 		samples: number;
-		top1: number;
-		top3: number;
-		p95_ms: number;
-		measured_on: string;
 	};
-	index: {
+	validation?: OfficeSearchMetrics & {
+		scope: 'isolated_validation';
+		cases: 30;
+		samples: 180;
+	};
+	index: OfficeAutomation & {
 		status: (typeof indexStatuses)[number];
 		generation: number;
 		updated_at: number | null;
@@ -323,26 +346,45 @@ export type OfficeCatalog = {
 		retry_at?: number | null;
 		failures?: number;
 		paused?: boolean;
+		history?: OfficeIndexGeneration[];
 	};
 	permissions: { sync: boolean; rollback: boolean };
 };
 
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const validSearchMetrics = (result: OfficeSearchMetrics, version: string) =>
+	result.method === 'hybrid' &&
+	result.version === '576' &&
+	result.version === version &&
+	isCount(result.top1) &&
+	isCount(result.top3) &&
+	result.top1 <= result.top3 &&
+	Number.isFinite(result.p95_ms) &&
+	result.p95_ms > 0 &&
+	result.p95_ms < 60000 &&
+	typeof result.measured_on === 'string' &&
+	/^\d{4}-\d{2}-\d{2}$/.test(result.measured_on) &&
+	Number.isFinite(Date.parse(result.measured_on)) &&
+	new Date(result.measured_on).toISOString().startsWith(result.measured_on);
+
 const validRetrieval = (result: OfficeCatalog['retrieval'], version: string) =>
 	result === undefined ||
 	(result?.scope === 'isolated_fixture' &&
-		result.method === 'hybrid' &&
-		result.version === '576' &&
-		result.version === version &&
-		[result.cases, result.samples, result.top1, result.top3].every(isCount) &&
-		result.cases > 0 &&
-		result.cases <= result.samples &&
-		result.top1 <= result.top3 &&
-		result.top3 <= result.samples &&
-		Number.isFinite(result.p95_ms) &&
-		result.p95_ms >= 0 &&
-		typeof result.measured_on === 'string' &&
-		/^\d{4}-\d{2}-\d{2}$/.test(result.measured_on));
+		validSearchMetrics(result, version) &&
+		result.cases === 55 &&
+		result.samples === 330 &&
+		result.top3 <= result.samples);
+
+// Validation counts hits per distinct question. Repeats only measure latency.
+const validValidation = (result: OfficeCatalog['validation'], version: string) =>
+	result === undefined ||
+	(result?.scope === 'isolated_validation' &&
+		validSearchMetrics(result, version) &&
+		result.cases === 30 &&
+		result.samples === 180 &&
+		result.top3 <= result.cases &&
+		Object.keys(result).length === 9);
+
 const validReview = (row: OfficeReviewedSystem) =>
 	['share', 'order', 'slot', 'web'].includes(row?.system) &&
 	['published_source', 'pending_review', 'unverified'].includes(row.source_status) &&
@@ -366,6 +408,33 @@ const validReviews = (rows?: OfficeReviewedSystem[]) =>
 
 const validTime = (seconds: number | null) =>
 	seconds === null || (Number.isFinite(seconds) && seconds > 0 && seconds < 1e12);
+
+const validSecond = (seconds: number) =>
+	Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 253402300799;
+const validAutomation = ({ automation, next_check, paused, retry_at }: OfficeCatalog['index']) => {
+	if (automation === undefined) return next_check === undefined;
+	if ((automation === 'paused') !== (paused === true)) return false;
+	if (automation === 'retry') return validSecond(next_check) && next_check === retry_at;
+	if (retry_at != null) return false;
+	if (automation === 'scheduled') return validSecond(next_check);
+	return (automation === 'off' || automation === 'paused') && next_check === null;
+};
+
+const validHistory = ({ generation, history }: OfficeCatalog['index']) =>
+	history === undefined ||
+	(Array.isArray(history) &&
+		history.length === Math.min(generation, 5) &&
+		history.every(
+			(row, position) =>
+				row?.generation === generation - position &&
+				typeof row.version === 'string' &&
+				/^[0-9]{1,12}$/.test(row.version) &&
+				validSecond(row.updated_at) &&
+				[row.added, row.changed, row.removed].every((count) => isCount(count) && count <= 10000) &&
+				typeof row.matches_source === 'boolean' &&
+				Object.keys(row).length === 7
+		));
+
 const validInventory = (row: OfficeCatalogInventory) =>
 	typeof row?.version === 'string' &&
 	[
@@ -418,6 +487,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validTime(result.source_verified_at) ||
 		!validReviews(result.reviewed_systems) ||
 		!validRetrieval(result.retrieval, result.source_catalog.version) ||
+		!validValidation(result.validation, result.source_catalog.version) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
 		!isCount(result.index?.generation) ||
@@ -425,6 +495,8 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		(result.index.paused !== undefined && typeof result.index.paused !== 'boolean') ||
 		!validTime(result.index.updated_at) ||
 		!validTime(result.index.retry_at ?? null) ||
+		!validAutomation(result.index) ||
+		!validHistory(result.index) ||
 		(result.index.previous_generation !== null && !isCount(result.index.previous_generation)) ||
 		![
 			result.index.added,

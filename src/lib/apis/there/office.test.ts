@@ -138,6 +138,96 @@ describe('Finance employee navigation', () => {
 	});
 });
 
+describe('Finance index history and automatic checks', () => {
+	const rows = Array.from({ length: 5 }, (_, position) => ({
+		generation: overview.index.generation - position,
+		version: '576',
+		updated_at: overview.index.updated_at - position * 300,
+		added: 1,
+		changed: 0,
+		removed: 0,
+		matches_source: position === 0
+	}));
+	const due = 1800000600;
+
+	it.each([
+		{ automation: 'off', next_check: null },
+		{ automation: 'paused', paused: true, next_check: null },
+		{ automation: 'scheduled', next_check: due },
+		{ automation: 'retry', next_check: due, retry_at: due }
+	])('accepts %s with a continuous five-generation history', async (schedule) => {
+		const payload = { ...overview, index: { ...overview.index, history: rows, ...schedule } };
+		setup(payload);
+		expect(await getOfficeCatalog('test-session')).toEqual(payload);
+	});
+
+	it('accepts empty, initial and pre-automation indexes', async () => {
+		for (const extra of [
+			{ generation: 0, status: 'empty', history: [], previous_generation: null, updated_at: null },
+			{ generation: 1, history: [{ ...rows[0], generation: 1 }], previous_generation: null },
+			{ paused: true },
+			{ retry_at: due }
+		]) {
+			const payload = { ...overview, index: { ...overview.index, ...extra } };
+			setup(payload);
+			expect(await getOfficeCatalog('test-session')).toEqual(payload);
+		}
+	});
+
+	it.each([
+		{ next_check: null },
+		{ automation: 'off' },
+		{ automation: 'unknown', next_check: null },
+		{ automation: 'off', next_check: due },
+		{ automation: 'paused', paused: false, next_check: null },
+		{ automation: 'scheduled', paused: true, next_check: due },
+		{ automation: 'scheduled', next_check: due, retry_at: due },
+		{ automation: 'scheduled', next_check: null },
+		{ automation: 'scheduled', next_check: 0 },
+		{ automation: 'scheduled', next_check: due + 0.5 },
+		{ automation: 'scheduled', next_check: due * 1000 },
+		{ automation: 'retry', next_check: due, retry_at: due + 1 },
+		{ automation: 'retry', next_check: due },
+		{ automation: 'retry', next_check: null, retry_at: null }
+	])('rejects an inconsistent automatic check', async (patch) => {
+		setup({ ...overview, index: { ...overview.index, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		{ history: null },
+		{ history: [] },
+		{ history: rows.slice(0, 4) },
+		{ history: [...rows, { ...rows[4], generation: 3 }] },
+		{ history: [...rows].reverse() },
+		{ history: [rows[0], ...rows.slice(2), rows[4]] },
+		{ generation: 0, history: [{ ...rows[0], generation: 0 }] }
+	])('rejects incomplete or misordered history', async (patch) => {
+		setup({ ...overview, index: { ...overview.index, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		{ generation: 7 },
+		{ version: 576 },
+		{ version: '' },
+		{ version: '576-beta' },
+		{ version: '1234567890123' },
+		{ updated_at: 0 },
+		{ updated_at: 10.5 },
+		{ added: -1 },
+		{ changed: 0.5 },
+		{ removed: 10001 },
+		{ matches_source: 'true' },
+		{ matches_source: undefined },
+		{ private: 'unexpected' }
+	])('rejects invalid fields and extra metadata in history rows', async (patch) => {
+		const history = [{ ...rows[0], ...patch }, ...rows.slice(1)];
+		setup({ ...overview, index: { ...overview.index, history } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+});
+
 describe('THERE business catalog', () => {
 	const candidate = {
 		...overview.candidate_catalogs[0],
@@ -225,11 +315,63 @@ describe('THERE business catalog', () => {
 		expect((await getOfficeCatalog('test-session')).retrieval).toEqual(retrieval);
 	});
 
+	const validation = {
+		...retrieval,
+		scope: 'isolated_validation',
+		cases: 30,
+		samples: 180,
+		top1: 23,
+		top3: 24,
+		p95_ms: 2.345
+	};
+
+	it('keeps independent question hits separate from repeated regression runs', async () => {
+		for (const metrics of [
+			{ retrieval, validation },
+			{ validation },
+			{ validation: { ...validation, top1: 0, top3: 0 } }
+		]) {
+			setup({ ...overview, ...metrics });
+			expect(await getOfficeCatalog('test-session')).toEqual({ ...overview, ...metrics });
+		}
+	});
+
+	it.each([
+		{ scope: 'production' },
+		{ scope: 'isolated_fixture' },
+		{ version: '586' },
+		{ method: 'keyword' },
+		{ cases: 55 },
+		{ samples: 330 },
+		{ top1: -1 },
+		{ top1: 23.5 },
+		{ top1: 25 },
+		{ top3: 31 },
+		{ top1: 138, top3: 144 },
+		{ p95_ms: -1 },
+		{ p95_ms: 0 },
+		{ p95_ms: 60000 },
+		{ p95_ms: '1' },
+		{ p95_ms: null },
+		{ measured_on: '2026-02-31' },
+		{ hit_rate: '100%' }
+	])('blocks inconsistent validation even alongside a passing regression', async (patch) => {
+		setup({ ...overview, retrieval, validation: { ...validation, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('rejects validation and regression values exchanged between fields', async () => {
+		setup({ ...overview, retrieval: validation, validation: retrieval });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	it.each([
 		{ scope: 'production' },
 		{ version: '586' },
 		{ top1: 331 },
 		{ top3: 329 },
+		{ cases: 30 },
+		{ samples: 180, top1: 180, top3: 180 },
 		{ p95_ms: -1 },
 		{ method: 'unspecified' }
 	])('rejects ambiguous or inconsistent metrics', async (patch) => {

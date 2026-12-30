@@ -15,7 +15,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.access_grants import AccessGrant
 from open_webui.models.there import ThereOperation
 from open_webui.there_integration import office_index as index
-from open_webui.there_integration import office_navigation
+from open_webui.there_integration import office_navigation, office_status
 from open_webui.utils.auth import get_verified_user, get_verified_user_by_token
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -69,6 +69,7 @@ async def grants(db, subject, *, lock=False):
         AccessGrant.principal_id == subject,
         AccessGrant.resource_id.in_([
             'finance.inventory', 'finance.sync', 'finance.rollback', 'portfolio.inventory', 'finance.locate',
+            office_status.GRANT[0],
         ]),
     )
     if lock:
@@ -214,6 +215,33 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
     return result
 
 
+def record_read(db, subject, resource, action, now):
+    db.add(
+        ThereOperation(
+            id=str(uuid4()),
+            user_id=subject,
+            request_id=str(uuid4()),
+            resource_id=resource,
+            action=action,
+            state='prepared',
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+
+def project_optional(projection, rights, reviewed, rechecked):
+    # A cached inventory must never provide either optional projection.
+    projection.pop('reviewed_systems', None)
+    projection.pop('operations', None)
+    if ('portfolio.inventory', 'read') in rights and reviewed:
+        projection['reviewed_systems'] = reviewed
+    if office_status.GRANT in rights and rechecked:
+        summary = office_status.project(rechecked)
+        if summary:
+            projection['operations'] = summary
+
+
 @router.get('/catalog')
 async def catalog(request: Request, user=Depends(get_verified_user)):
     try:
@@ -235,31 +263,29 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                     reviewed = await asyncio.to_thread(source.reviewed_systems)
                 except (OSError, ValueError):
                     reviewed = []
+            check_ops = None
+            if office_status.GRANT in initial:
+                check_ops = await office_status.prepare(request, user)
             rollback_eligible, details = await index.describe(db, edition, offline=offline)
             rights = initial & await authorized(request, user, db, lock=True)
-            if extra in rights and reviewed:
-                projection['reviewed_systems'] = reviewed
             now = int(time.time())
             enabled = (
                 getattr(request.app.state, 'office_automatic', False) is True
                 and ('finance.sync', 'write') in await grants(db, AUTOMATIC, lock=True)
             )
             index.schedule(details, enabled, now)
-            db.add(
-                ThereOperation(
-                    id=str(uuid4()),
-                    user_id=user.id,
-                    request_id=str(uuid4()),
-                    resource_id=SYSTEM,
-                    action='office.catalog.read',
-                    state='prepared',
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
+            audit_ops = check_ops and office_status.GRANT in rights
+            if audit_ops:
+                record_read(db, user.id, office_status.GRANT[0], 'office.operations.status.read', now)
+            record_read(db, user.id, SYSTEM, 'office.catalog.read', now)
             await db.commit()
+            rechecked = None
+            if audit_ops:
+                rechecked = await check_ops()
+                rights &= await authorized(request, user, db, lock=True)
             if finalize:
                 finalize()
+            project_optional(projection, rights, reviewed, rechecked)
             permissions = {
                 'sync': ('finance.sync', 'write') in rights,
                 'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,

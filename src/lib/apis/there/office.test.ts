@@ -3,6 +3,7 @@ import {
 	getOfficeCatalog,
 	officeAccessState,
 	officeDeploymentState,
+	officeOperationsRemaining,
 	updateOfficeCatalog,
 	hasOfficeNavigation,
 	locateOfficePage
@@ -137,6 +138,118 @@ describe('Finance employee navigation', () => {
 		} finally {
 			clock.mockRestore();
 		}
+	});
+});
+
+describe('Systems and Monitor read-only snapshot', () => {
+	const snapshot = {
+		checked_at: 1800000000.125,
+		oldest_observed_at: 1799999999.75,
+		valid_for_ms: 30000,
+		source_status: 'recent_snapshot',
+		local_restore: 'consistent',
+		asset_binding: 'unverified',
+		independent_restore: 'unverified',
+		audit_status: 'normal'
+	} as const;
+	const access = {
+		inventory: true,
+		portfolio: false,
+		sync: true,
+		rollback: false,
+		business_data: false,
+		execute: false
+	};
+
+	it('never infers operations access from catalog or portfolio access', async () => {
+		for (const rights of [undefined, access, { ...access, portfolio: true }]) {
+			setup({ ...overview, access: rights });
+			expect(await getOfficeCatalog('test-session')).not.toHaveProperty('operations');
+		}
+	});
+
+	it.each([
+		{},
+		{ oldest_observed_at: snapshot.checked_at, audit_status: 'warning', valid_for_ms: 1 },
+		{ source_status: 'stale', audit_status: 'full', asset_binding: 'confirmed' },
+		{ source_status: 'missing', oldest_observed_at: null, local_restore: 'unverified' },
+		{ independent_restore: 'confirmed' },
+		{
+			source_status: 'unverified',
+			oldest_observed_at: null,
+			local_restore: 'unverified',
+			audit_status: 'unverified'
+		}
+	])('accepts only a scoped status summary on the original catalog GET', async (patch) => {
+		const operations = { ...snapshot, ...patch };
+		const fetch = setup({ ...overview, access, operations });
+		const catalog = await getOfficeCatalog('test-session');
+		expect(catalog.operations).toEqual(operations);
+		expect(catalog.access).toEqual(access);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(fetch.mock.calls[0][0]).toBe('/api/v1/there/office/catalog');
+		expect(fetch.mock.calls[0][1].cache).toBe('no-store');
+	});
+
+	it.each([
+		null,
+		[],
+		'allowed',
+		{ ...snapshot, raw: 'private' },
+		{ ...snapshot, checked_at: null },
+		{ ...snapshot, checked_at: 0 },
+		{ ...snapshot, checked_at: 1e12 },
+		{ ...snapshot, checked_at: 253402300800 },
+		{ ...snapshot, oldest_observed_at: 0 },
+		{ ...snapshot, oldest_observed_at: snapshot.checked_at + 0.001 },
+		{ ...snapshot, oldest_observed_at: null },
+		{ ...snapshot, source_status: 'stale', oldest_observed_at: null },
+		{ ...snapshot, source_status: 'missing' },
+		{ ...snapshot, local_restore: 'unverified' },
+		{ ...snapshot, source_status: 'missing', oldest_observed_at: null },
+		{
+			...snapshot,
+			source_status: 'missing',
+			oldest_observed_at: null,
+			independent_restore: 'confirmed'
+		},
+		{
+			...snapshot,
+			source_status: 'unverified',
+			oldest_observed_at: null,
+			local_restore: 'unverified',
+			asset_binding: 'confirmed'
+		},
+		{ ...snapshot, source_status: 'unverified' },
+		{ ...snapshot, source_status: 'live', oldest_observed_at: null },
+		{ ...snapshot, valid_for_ms: -1 },
+		{ ...snapshot, valid_for_ms: 0 },
+		{ ...snapshot, valid_for_ms: 1.1 },
+		{ ...snapshot, valid_for_ms: 30001 },
+		{ ...snapshot, valid_for_ms: '30000' },
+		{ ...snapshot, local_restore: 'confirmed' },
+		{ ...snapshot, asset_binding: 'consistent' },
+		{ ...snapshot, independent_restore: 'confirmed', local_restore: 'unverified' },
+		{ ...snapshot, independent_restore: 'consistent' },
+		{ ...snapshot, audit_status: 'healthy' },
+		{ ...snapshot, audit_status: undefined }
+	])('drops an invalid operations section without blocking Finance', async (operations) => {
+		setup({ ...overview, access, operations });
+		const catalog = await getOfficeCatalog('test-session');
+		expect(catalog).not.toHaveProperty('operations');
+		expect(catalog).toEqual({ ...overview, access });
+	});
+
+	it('discards the status for a legacy response with no explicit inventory rights', async () => {
+		setup({ ...overview, access: undefined, operations: snapshot });
+		expect(await getOfficeCatalog('test-session')).not.toHaveProperty('operations');
+	});
+
+	it('deducts the entire request time and hides on expiry or clock reversal', () => {
+		expect(officeOperationsRemaining(snapshot, 125, 625.5)).toBe(29499);
+		expect(officeOperationsRemaining(snapshot, 125, 30125)).toBe(0);
+		expect(officeOperationsRemaining(snapshot, 125, 30126)).toBe(0);
+		expect(officeOperationsRemaining(snapshot, 125, 124)).toBe(0);
 	});
 });
 

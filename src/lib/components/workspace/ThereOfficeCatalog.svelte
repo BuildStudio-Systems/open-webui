@@ -5,8 +5,10 @@
 		getOfficeCatalog,
 		officeAccessState,
 		officeDeploymentState,
+		officeOperationsRemaining,
 		ThereRequestError,
 		type OfficeCatalog,
+		type OfficeOperations,
 		type OfficeUpdateReceipt
 	} from '$lib/apis/there';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
@@ -39,6 +41,24 @@
 		allowed: 'Access granted',
 		denied: 'Not available',
 		unknown: 'Access unverified'
+	};
+	const operationFields = [
+		['source_status', 'Source intake'],
+		['asset_binding', 'Asset binding'],
+		['local_restore', 'Local restore check'],
+		['independent_restore', 'Independent recovery'],
+		['audit_status', 'Audit log']
+	] as const;
+	const operationStates: Record<OfficeOperations[(typeof operationFields)[number][0]], string> = {
+		recent_snapshot: 'Recent snapshot',
+		stale: 'Outdated snapshot',
+		missing: 'Missing observations',
+		unverified: 'Unverified',
+		confirmed: 'Confirmed',
+		consistent: 'Consistent',
+		normal: 'Normal',
+		warning: 'Approaching capacity',
+		full: 'At capacity'
 	};
 	const indexLabels: Record<OfficeCatalog['index']['status'], string> = {
 		ready: 'Index ready',
@@ -75,6 +95,9 @@
 	let failed = false;
 	let operation: AbortController | undefined;
 	let verificationTimer: number | undefined;
+	let operations: OfficeOperations | undefined;
+	let operationsTimer: number | undefined;
+	let focusEpoch = 0;
 	let deployment: OfficeCatalog['source_deployment_status'] = 'unverified';
 	let secondsLeft = 0;
 
@@ -84,8 +107,15 @@
 		timeStyle: 'short'
 	});
 
+	function clearOperations() {
+		focusEpoch++;
+		window.clearTimeout(operationsTimer);
+		operations = undefined;
+	}
+
 	function clear() {
 		operation?.abort();
+		clearOperations();
 		window.clearTimeout(verificationTimer);
 		deployment = 'unverified';
 		secondsLeft = 0;
@@ -164,10 +194,21 @@
 				}
 			}
 			const requestedAt = performance.now();
+			const focus = document.hasFocus() ? focusEpoch : -1;
 			const next = await getOfficeCatalog(sessionToken, signal);
 			if (isCurrent(signal)) {
+				const status = next.operations;
+				// The main catalog and its verification timer can outlive this short lease.
+				delete next.operations;
 				snapshot = next;
 				updateVerification(next, requestedAt, signal);
+				if (status && focus === focusEpoch && document.hasFocus() && !document.hidden) {
+					const remaining = officeOperationsRemaining(status, requestedAt);
+					if (remaining > 0) {
+						operations = status;
+						operationsTimer = window.setTimeout(clearOperations, remaining);
+					}
+				}
 			}
 		} catch (error) {
 			if (!isCurrent(signal)) return;
@@ -190,6 +231,7 @@
 			}
 		};
 		document.addEventListener('visibilitychange', visibility);
+		window.addEventListener('blur', clearOperations);
 		window.addEventListener('storage', tokenChanged);
 		const interval = window.setInterval(() => {
 			if (!failed) void refresh();
@@ -198,6 +240,7 @@
 		return () => {
 			clear();
 			document.removeEventListener('visibilitychange', visibility);
+			window.removeEventListener('blur', clearOperations);
 			window.removeEventListener('storage', tokenChanged);
 			window.clearInterval(interval);
 		};
@@ -299,6 +342,65 @@
 				)}
 			</p>
 		</section>
+		{#if operations}
+			<section
+				data-office-operations
+				class="min-w-0 space-y-3 break-words rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
+			>
+				<h3 class="text-base font-semibold">{$i18n.t('Systems and Monitor')}</h3>
+				<p class={secondary}>{$i18n.t('Five sources. This snapshot does not show live status.')}</p>
+				<dl class="grid grid-cols-1 gap-x-6 gap-y-2 text-xs sm:grid-cols-2 sm:text-sm">
+					{#each operationFields as [field, label]}
+						{@const state = operations[field]}
+						<div
+							data-operations-field={field}
+							data-operations-state={state}
+							class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1"
+						>
+							<dt class="min-w-0">{$i18n.t(label)}</dt>
+							<dd
+								class="ms-auto min-w-0 font-medium {state === 'full'
+									? 'text-red-700 dark:text-red-400'
+									: ['warning', 'missing', 'stale'].includes(state)
+										? 'text-amber-700 dark:text-amber-300'
+										: state === 'unverified'
+											? 'text-gray-500 dark:text-gray-400'
+											: ''}"
+							>
+								{$i18n.t(operationStates[state])}
+							</dd>
+						</div>
+					{/each}
+				</dl>
+				<div
+					class="{secondary} flex flex-wrap gap-x-6 gap-y-1 border-t border-gray-100 pt-3 dark:border-gray-800"
+				>
+					<p class="min-w-0">
+						{$i18n.t('Checked at')}
+						<time
+							data-operations-checked
+							datetime={new Date(operations.checked_at * 1000).toISOString()}
+						>
+							{date.format(operations.checked_at * 1000)}
+						</time>
+					</p>
+					{#if operations.oldest_observed_at !== null}
+						<p class="min-w-0">
+							{$i18n.t('Oldest observation')}
+							<time
+								data-operations-oldest
+								datetime={new Date(operations.oldest_observed_at * 1000).toISOString()}
+							>
+								{date.format(operations.oldest_observed_at * 1000)}
+							</time>
+						</p>
+					{/if}
+				</div>
+				<p class={secondary}>
+					{$i18n.t('Local consistency does not confirm independent recovery.')}
+				</p>
+			</section>
+		{/if}
 		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
 			<h3 class="text-base font-semibold">
 				Finance · {$i18n.t('Source release')}

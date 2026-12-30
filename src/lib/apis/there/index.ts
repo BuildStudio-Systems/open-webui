@@ -333,6 +333,17 @@ type OfficeAccess = {
 	execute: false;
 };
 
+export type OfficeOperations = {
+	checked_at: number;
+	oldest_observed_at: number | null;
+	valid_for_ms: number;
+	source_status: 'recent_snapshot' | 'stale' | 'missing' | 'unverified';
+	local_restore: 'consistent' | 'unverified';
+	asset_binding: 'confirmed' | 'unverified';
+	independent_restore: 'confirmed' | 'unverified';
+	audit_status: 'normal' | 'warning' | 'full' | 'unverified';
+};
+
 export type OfficeCatalog = {
 	status: 'ok';
 	system: 'finance';
@@ -366,6 +377,7 @@ export type OfficeCatalog = {
 	};
 	permissions: { sync: boolean; rollback: boolean };
 	access?: OfficeAccess;
+	operations?: OfficeOperations;
 };
 
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
@@ -426,6 +438,44 @@ const validReviews = (rows?: OfficeReviewedSystem[]) =>
 
 const validTime = (seconds: number | null) =>
 	seconds === null || (Number.isFinite(seconds) && seconds > 0 && seconds < 1e12);
+
+// The isolated operations grant is conveyed only by this bounded projection.
+// Reject the entire optional section if an unreviewed field or combination appears.
+const validOperations = (row: OfficeOperations) => {
+	if (!row || typeof row !== 'object' || Object.keys(row).length !== 8) return false;
+	const observed = row.oldest_observed_at;
+	const dated = row.source_status === 'recent_snapshot' || row.source_status === 'stale';
+	return (
+		Number.isFinite(row.checked_at) &&
+		validTime(row.checked_at) &&
+		row.checked_at < 253402300800 &&
+		(dated
+			? observed !== null &&
+				validTime(observed) &&
+				observed <= row.checked_at &&
+				row.local_restore === 'consistent'
+			: (row.source_status === 'missing' || row.source_status === 'unverified') &&
+				observed === null &&
+				row.local_restore === 'unverified' &&
+				row.asset_binding === 'unverified' &&
+				row.independent_restore === 'unverified') &&
+		Number.isSafeInteger(row.valid_for_ms) &&
+		row.valid_for_ms >= 1 &&
+		row.valid_for_ms <= 30000 &&
+		['confirmed', 'unverified'].includes(row.asset_binding) &&
+		['confirmed', 'unverified'].includes(row.independent_restore) &&
+		['normal', 'warning', 'full', 'unverified'].includes(row.audit_status)
+	);
+};
+
+export function officeOperationsRemaining(
+	row: OfficeOperations,
+	requestedAt: number,
+	now = performance.now()
+) {
+	const elapsed = now - requestedAt;
+	return elapsed >= 0 ? Math.max(0, Math.floor(row.valid_for_ms - elapsed)) : 0;
+}
 
 const validSecond = (seconds: number) =>
 	Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 253402300799;
@@ -584,6 +634,12 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validOfficeAccess(result)
 	) {
 		throw new ThereRequestError(403, 'Catalog unavailable');
+	}
+	if (
+		result.operations !== undefined &&
+		(!result.access?.inventory || !validOperations(result.operations))
+	) {
+		delete result.operations;
 	}
 	return result;
 };

@@ -66,18 +66,31 @@ def difference(before, after):
     }
 
 
+def _valid_source_ids(row):
+    return (
+        type(row.version) is str and re.fullmatch(r'[0-9]{1,12}', row.version)
+        and type(row.revision) is str and re.fullmatch(r'[a-f0-9]{40}', row.revision)
+        and type(row.registry) is str and re.fullmatch(r'[a-f0-9]{64}', row.registry)
+    )
+
+
+def _valid_manifest(manifest):
+    return (
+        type(manifest) is dict and 0 < len(manifest) <= 10000
+        and all(
+            type(key) is str and 0 < len(key) <= 256 and '\x00' not in key
+            and type(value) is str and re.fullmatch('[a-f0-9]{64}', value)
+            for key, value in manifest.items()
+        )
+    )
+
+
 def validate(row):
     if (
-        type(row.version) is not str
-        or not re.fullmatch(r'[0-9]{1,12}', row.version)
+        not _valid_source_ids(row)
         or type(row.updated_at) is not int
         or not 0 < row.updated_at <= 253402300799
-        or type(row.manifest) is not dict
-        or not 0 < len(row.manifest) <= 10000
-        or any(
-            not key or len(key) > 256 or type(value) is not str or not re.fullmatch('[a-f0-9]{64}', value)
-            for key, value in row.manifest.items()
-        )
+        or not _valid_manifest(row.manifest)
         or type(row.delta) is not dict
         or row.delta.keys() != {'added', 'changed', 'removed'}
         or any(type(value) is not int or not 0 <= value <= 10000 for value in row.delta.values())
@@ -241,9 +254,13 @@ async def verify_documents(db, version, *, keys=None, lock=False):
 
 
 async def _ingest(db, system, source):
+    if not 0 < len(source.documents) <= 10000 or any(
+        type(entry.key) is not str or type(entry.data) is not str for entry in source.documents
+    ):
+        raise SourceFailure('invalid_documents')
     manifest = {entry.key: entry.digest for entry in source.documents}
     if (
-        not manifest
+        not _valid_manifest(manifest)
         or len(manifest) != len(source.documents)
         or source.system != system
         or source.digest != edition_digest(system, source.version, source.revision, source.registry, manifest)
@@ -262,7 +279,7 @@ async def _ingest(db, system, source):
 
 
 async def _prepare(db, system, source, current, rollback):
-    if type(source.version) is not str or not re.fullmatch(r'[0-9]{1,12}', source.version):
+    if not _valid_source_ids(source):
         raise SourceFailure('invalid_source_version')
     recent_versions = await recent(db, system, current.generation)
     if rollback:
@@ -354,7 +371,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
                 generation = await _prepare(db, system, source, current, action == 'rollback')
         except (SourceFailure, OSError, ValueError):
             failures = current.failures + 1
-            retry = now + min(3600, 30 * (2 ** min(failures - 1, 7)))
+            retry = int(time.time()) + min(3600, 30 * (2 ** min(failures - 1, 7)))
             audit.state, audit.error_code = 'failed', 'source_unavailable'
             await db.execute(
                 sa.update(head)
@@ -363,6 +380,8 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
                     failures=failures,
                     retry_at=retry,
                     next_check=retry,
+                    # A forward sync is never a retry of an unsuccessful rollback.
+                    paused=current.paused or action == 'rollback',
                 )
             )
         else:
@@ -374,7 +393,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
                     generation=generation,
                     failures=0,
                     retry_at=None,
-                    next_check=now + 300,
+                    next_check=int(time.time()) + 300,
                     paused=action == 'rollback',
                 )
             )

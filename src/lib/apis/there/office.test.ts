@@ -336,6 +336,14 @@ describe('THERE business catalog', () => {
 		}
 	});
 
+	it('accepts all 45 distinct hits over the new six-run validation set', async () => {
+		const expanded = { ...validation, cases: 45, samples: 270, top1: 42, top3: 45 };
+		setup({ ...overview, retrieval, validation: expanded });
+		const result = await getOfficeCatalog('test-session');
+		expect(result.validation).toEqual(expanded);
+		expect(result.retrieval).toEqual(retrieval);
+	});
+
 	it.each([
 		{ scope: 'production' },
 		{ scope: 'isolated_fixture' },
@@ -343,6 +351,10 @@ describe('THERE business catalog', () => {
 		{ method: 'keyword' },
 		{ cases: 55 },
 		{ samples: 330 },
+		{ cases: 45, samples: 180 },
+		{ cases: 30, samples: 270 },
+		{ cases: 40, samples: 240 },
+		{ cases: 45, samples: 270, top3: 46 },
 		{ top1: -1 },
 		{ top1: 23.5 },
 		{ top1: 25 },
@@ -425,6 +437,7 @@ describe('THERE business catalog', () => {
 		expect(await getOfficeCatalog('test-session', signal)).toEqual(overview);
 		const [url, options] = fetchMock.mock.calls[0];
 		expect(url).toBe('/api/v1/there/office/catalog');
+		expect(options.redirect).toBe('error');
 		expect(options.cache).toBe('no-store');
 		expect(options.signal).toBe(signal);
 		expect(options.headers.get('Authorization')).toBe('Bearer test-session');
@@ -436,6 +449,8 @@ describe('THERE business catalog', () => {
 		{ ...overview, source_catalog: overview.candidate_catalogs[0] },
 		{ ...overview, candidate_catalogs: [overview.source_catalog] },
 		{ ...overview, index: { ...overview.index, generation: -1 } },
+		{ ...overview, index: { ...overview.index, previous_generation: 6 } },
+		{ ...overview, index: { ...overview.index, generation: 1, previous_generation: 0 } },
 		{ ...overview, index: { ...overview.index, updated_at: 1e280 } },
 		{ ...overview, source_catalog: { ...source, by_channel: {} } },
 		{ ...overview, source_deployment_status: 'source_version_confirmed' }
@@ -445,14 +460,58 @@ describe('THERE business catalog', () => {
 	});
 
 	it.each(['sync', 'rollback'] as const)('binds %s to the visible generation', async (action) => {
-		const fetchMock = setup({ status: 'ok' });
-		await updateOfficeCatalog('test-session', action, 8, 'test-intent');
+		const fetchMock = setup({ status: 'applied' });
+		expect(await updateOfficeCatalog('test-session', action, 8, 'test-intent')).toEqual({
+			status: 'applied'
+		});
 		const [url, options] = fetchMock.mock.calls[0];
 		expect(url).toBe(`/api/v1/there/office/catalog/${action}`);
 		expect(options.method).toBe('POST');
+		expect(options.redirect).toBe('error');
 		expect(options.headers.get('Authorization')).toBe('Bearer test-session');
 		expect(options.headers.get('Idempotency-Key')).toBe('test-intent');
 		expect(JSON.parse(options.body)).toEqual({ expected_generation: 8 });
+	});
+
+	it.each(['duplicate', 'unchanged'])(
+		'recognizes a %s receipt without repeating writes',
+		async (status) => {
+			const fetchMock = setup({ status, extra: 'discard' });
+			await expect(updateOfficeCatalog('test-session', 'sync', 0, 'test-intent')).resolves.toEqual({
+				status
+			});
+			expect(fetchMock).toHaveBeenCalledOnce();
+		}
+	);
+
+	it.each([null, {}, { status: 'ok' }, { status: 'denied' }, { status: 'pending' }])(
+		'treats unrecognized success responses as unconfirmed',
+		async (body) => {
+			const fetchMock = setup(body);
+			await expect(
+				updateOfficeCatalog('test-session', 'rollback', 8, 'test-intent')
+			).rejects.toMatchObject({
+				status: 503,
+				catalogUpdateFailed: false
+			});
+			expect(fetchMock).toHaveBeenCalledOnce();
+		}
+	);
+
+	it.each([
+		['rollback', 0],
+		['rollback', 1],
+		['sync', -1],
+		['sync', 3.5],
+		['sync', Number.MAX_SAFE_INTEGER + 1]
+	] as const)('does not submit %s at invalid generation %i', async (action, generation) => {
+		const fetchMock = setup({ status: 'applied' });
+		await expect(
+			updateOfficeCatalog('test-session', action, generation, 'test-intent')
+		).rejects.toMatchObject({
+			status: 409
+		});
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it.each([

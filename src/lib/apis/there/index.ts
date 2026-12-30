@@ -310,6 +310,11 @@ type OfficeSearchMetrics = {
 	measured_on: string;
 };
 
+const registeredValidationSizes = [
+	{ cases: 30, samples: 180 },
+	{ cases: 45, samples: 270 }
+] as const;
+
 export type OfficeCatalog = {
 	status: 'ok';
 	system: 'finance';
@@ -327,14 +332,12 @@ export type OfficeCatalog = {
 	reviewed_systems?: OfficeReviewedSystem[];
 	retrieval?: OfficeSearchMetrics & {
 		scope: 'isolated_fixture';
-		cases: number;
-		samples: number;
+		cases: 55;
+		samples: 330;
 	};
 	validation?: OfficeSearchMetrics & {
 		scope: 'isolated_validation';
-		cases: 30;
-		samples: 180;
-	};
+	} & (typeof registeredValidationSizes)[number];
 	index: OfficeAutomation & {
 		status: (typeof indexStatuses)[number];
 		generation: number;
@@ -380,8 +383,9 @@ const validValidation = (result: OfficeCatalog['validation'], version: string) =
 	result === undefined ||
 	(result?.scope === 'isolated_validation' &&
 		validSearchMetrics(result, version) &&
-		result.cases === 30 &&
-		result.samples === 180 &&
+		registeredValidationSizes.some(
+			(size) => size.cases === result.cases && size.samples === result.samples
+		) &&
 		result.top3 <= result.cases &&
 		Object.keys(result).length === 9);
 
@@ -477,7 +481,10 @@ const validCandidates = ({
 };
 
 export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
-	const result = await request<OfficeCatalog>(token, '/office/catalog', { signal });
+	const result = await request<OfficeCatalog>(token, '/office/catalog', {
+		signal,
+		redirect: 'error'
+	});
 	if (
 		result?.status !== 'ok' ||
 		result.system !== 'finance' ||
@@ -497,7 +504,9 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validTime(result.index.retry_at ?? null) ||
 		!validAutomation(result.index) ||
 		!validHistory(result.index) ||
-		(result.index.previous_generation !== null && !isCount(result.index.previous_generation)) ||
+		(result.index.previous_generation !== null &&
+			(result.index.generation < 2 ||
+				result.index.previous_generation !== result.index.generation - 1)) ||
 		![
 			result.index.added,
 			result.index.changed,
@@ -512,19 +521,32 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	return result;
 };
 
-export const updateOfficeCatalog = (
+const successfulUpdates = ['applied', 'unchanged', 'duplicate'] as const;
+export type OfficeUpdateReceipt = { status: (typeof successfulUpdates)[number] };
+
+export const updateOfficeCatalog = async (
 	token: string,
 	action: 'sync' | 'rollback',
 	generation: number,
 	key: string,
 	signal?: AbortSignal
-) =>
-	request<unknown>(token, `/office/catalog/${action}`, {
+): Promise<OfficeUpdateReceipt> => {
+	if (!isCount(generation) || (action === 'rollback' && generation < 2)) {
+		throw new ThereRequestError(409, 'Invalid generation');
+	}
+	const result = await request<OfficeUpdateReceipt>(token, `/office/catalog/${action}`, {
 		method: 'POST',
+		redirect: 'error',
 		headers: intentHeaders(key),
 		body: JSON.stringify({ expected_generation: generation }),
 		signal
 	});
+	// Unrecognized 2xx replies must not consume the pending idempotency key.
+	if (!successfulUpdates.includes(result?.status)) {
+		throw new ThereRequestError(503, 'Unconfirmed update');
+	}
+	return { status: result.status };
+};
 
 const identifier = (id: string) => encodeURIComponent(id);
 

@@ -21,10 +21,7 @@ audit = sa.table(
 
 
 async def active(db, edition, *, lock=False, keys=()):
-    query = sa.select(index.head).where(index.head.c.system == 'finance')
-    if lock:
-        query = query.with_for_update(read=True)
-    head = (await db.execute(query)).one()
+    head = await index.state(db, 'finance', lock=lock)
     snapshot = await index.snapshot(db, 'finance', head.generation, lock=lock)
     if not snapshot or head.failures or snapshot.digest != edition.digest:
         raise index.SourceFailure('unconfirmed_index')

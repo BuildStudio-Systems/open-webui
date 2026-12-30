@@ -204,9 +204,10 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             initial = await authorized(request, user, db)
             source = request.app.state.office_source
             offline = False
+            finalize = None
             try:
                 edition = await asyncio.to_thread(source.load)
-                projection = await asyncio.to_thread(source.describe, edition)
+                projection, finalize = await asyncio.to_thread(source.prepare_inventory, edition)
             except (OSError, ValueError):
                 edition, projection = source.last_inventory()
                 offline = True
@@ -217,7 +218,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                     reviewed = await asyncio.to_thread(source.reviewed_systems)
                 except (OSError, ValueError):
                     reviewed = []
-            details = await index.describe(db, edition, offline=offline)
+            rollback_eligible, details = await index.describe(db, edition, offline=offline)
             rights = await authorized(request, user, db, lock=True)
             if extra in initial and extra in rights and reviewed:
                 projection['reviewed_systems'] = reviewed
@@ -240,12 +241,14 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                 )
             )
             await db.commit()
+            if finalize:
+                finalize()
             return {
                 **projection,
                 'index': details,
                 'permissions': {
                     'sync': ('finance.sync', 'write') in rights,
-                    'rollback': not offline and ('finance.rollback', 'write') in rights and details['generation'] > 1,
+                    'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
                 },
             }
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):

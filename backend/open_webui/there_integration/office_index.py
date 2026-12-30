@@ -107,6 +107,15 @@ async def state(db, system, *, lock=False):
     value = (await db.execute(query)).one_or_none()
     if value is None:
         raise SourceFailure('missing_head')
+    # A rollback always appends a generation. A head behind the journal is
+    # inconsistent even if it points to a valid, once-authorized edition.
+    latest = await db.scalar(
+        sa.select(sa.func.max(editions.c.generation)).where(editions.c.system == system)
+    )
+    if (latest is None and value.generation != 0) or (
+        latest is not None and (latest <= 0 or latest != value.generation)
+    ):
+        raise SourceFailure('history_mismatch')
     if (
         not 0 <= value.generation <= 9007199254740991
         or not 0 <= value.next_check <= 253402300799
@@ -139,6 +148,10 @@ async def recent(db, system, generation):
     return rows[:5]
 
 
+def same_release(row, source):
+    return (row.version, row.revision, row.registry) == (source.version, source.revision, source.registry)
+
+
 async def describe(db, source, *, offline=False):
     current = await state(db, source.system, lock=True)
     versions = await recent(db, source.system, current.generation)
@@ -153,7 +166,8 @@ async def describe(db, source, *, offline=False):
             await verify_documents(db, version)
         except SourceFailure:
             status = 'damaged'
-    return {
+    rollback_eligible = not offline and len(versions) > 1 and same_release(versions[1], source)
+    return rollback_eligible, {
         'status': 'source_unavailable' if offline else status,
         'generation': current.generation,
         'previous_generation': current.generation - 1 if current.generation > 1 else None,
@@ -248,11 +262,7 @@ async def _prepare(db, system, source, current, rollback):
         if current.generation <= 1:
             raise Conflict()
         previous = recent_versions[1]
-        if (previous.version, previous.revision, previous.registry) != (
-            source.version,
-            source.revision,
-            source.registry,
-        ):
+        if not same_release(previous, source):
             raise Conflict()
         manifest = previous.manifest
         digest = previous.digest

@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import i18n from '$lib/i18n';
-	import { getOfficeCatalog, ThereRequestError, type OfficeCatalog } from '$lib/apis/there';
+	import {
+		getOfficeCatalog,
+		ThereRequestError,
+		type OfficeCatalog,
+		type OfficeUpdateReceipt
+	} from '$lib/apis/there';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
 	import ClockRotateRight from '$lib/components/icons/ClockRotateRight.svelte';
 
@@ -10,7 +15,7 @@
 		action: 'sync' | 'rollback',
 		generation: number,
 		signal: AbortSignal
-	) => Promise<unknown>;
+	) => Promise<OfficeUpdateReceipt>;
 
 	const sourceLabels = {
 		source_version_confirmed: 'Deployed version verified',
@@ -51,6 +56,7 @@
 	let confirming = false;
 	let showHistory = false;
 	let message = '';
+	let receipt: OfficeUpdateReceipt['status'] | undefined;
 	let failed = false;
 	let operation: AbortController | undefined;
 
@@ -66,6 +72,7 @@
 		confirming = false;
 		busy = false;
 		message = '';
+		receipt = undefined;
 	}
 
 	function isCurrent(signal: AbortSignal) {
@@ -83,6 +90,14 @@
 		if (busy || document.hidden) return;
 		const prior = snapshot;
 		if (action && !prior?.permissions[action]) return;
+		if (action === 'sync' && confirming) return;
+		if (
+			action === 'rollback' &&
+			(!confirming ||
+				prior?.index.previous_generation == null ||
+				prior.index.status === 'source_unavailable')
+		)
+			return;
 		clear();
 		operation = new AbortController();
 		const signal = operation.signal;
@@ -92,9 +107,16 @@
 		try {
 			if (action && prior) {
 				try {
-					await submit(action, prior.index.generation, signal);
+					const result = await submit(action, prior.index.generation, signal);
 					if (!isCurrent(signal)) return;
-					message = action === 'sync' ? 'Sync request accepted' : 'Rollback request accepted';
+					receipt = result.status;
+					if (receipt === 'duplicate') {
+						message = 'This request was already processed. No further update was made.';
+					} else if (receipt === 'unchanged') {
+						message = 'The request completed without creating a new index generation.';
+					} else {
+						message = action === 'sync' ? 'Index synced' : 'Index restored';
+					}
 				} catch (error) {
 					if (!isCurrent(signal)) return;
 					if (denied(error)) throw error;
@@ -111,8 +133,10 @@
 			if (isCurrent(signal)) snapshot = next;
 		} catch (error) {
 			if (!isCurrent(signal)) return;
-			if (denied(error)) onDenied();
-			else failed = true;
+			if (denied(error)) {
+				clear();
+				onDenied();
+			} else failed = true;
 		} finally {
 			if (!signal.aborted) busy = false;
 		}
@@ -150,10 +174,14 @@
 			{$i18n.t(busy ? '刷新中…' : 'Refresh')}
 		</button>
 	</header>
-	{#if message}<p role="status">{$i18n.t(message)}</p>{/if}
+	{#if message}<p role="status" data-office-receipt={receipt}>{$i18n.t(message)}</p>{/if}
 	{#if failed}
 		<p role="alert" class="text-red-600 dark:text-red-400">
-			{$i18n.t('Catalog unavailable. Refresh to try again.')}
+			{$i18n.t(
+				receipt
+					? 'Could not reload the catalog. Use Refresh to check the result without resubmitting.'
+					: 'Catalog unavailable. Refresh to try again.'
+			)}
 		</p>
 	{/if}
 	{#if snapshot}
@@ -328,7 +356,7 @@
 				{#if !snapshot.permissions.sync && !snapshot.permissions.rollback}
 					<span>{$i18n.t('Read only')}</span>
 				{/if}
-				{#if snapshot.permissions.rollback}
+				{#if snapshot.permissions.rollback && index.status !== 'source_unavailable'}
 					<button
 						type="button"
 						class={button}
@@ -350,11 +378,19 @@
 				{/if}
 			</div>
 			{#if confirming && snapshot.permissions.rollback && index.previous_generation != null}
-				<div class="flex flex-wrap items-center gap-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-850">
-					<p class="me-auto">
+				<div
+					data-office-rollback
+					class="flex flex-wrap items-center gap-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-850"
+				>
+					<p class="w-full break-words font-medium">
 						{$i18n.t('Restore the index from generation {{generation}}?', {
 							generation: index.previous_generation
 						})}
+					</p>
+					<p class="{secondary} w-full">
+						{$i18n.t(
+							'Restoring the index pauses automatic sync until the next successful manual sync.'
+						)}
 					</p>
 					<button type="button" class={button} on:click={() => (confirming = false)}
 						>{$i18n.t('Cancel')}</button

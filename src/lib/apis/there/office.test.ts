@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	getOfficeCatalog,
+	officeAccessState,
+	officeDeploymentState,
 	updateOfficeCatalog,
 	hasOfficeNavigation,
 	locateOfficePage
@@ -135,6 +137,137 @@ describe('Finance employee navigation', () => {
 		} finally {
 			clock.mockRestore();
 		}
+	});
+});
+
+describe('Finance source access and verification', () => {
+	const access = {
+		inventory: true,
+		portfolio: false,
+		sync: true,
+		rollback: false,
+		business_data: false,
+		execute: false
+	} as const;
+	const load = async (patch: object) => {
+		setup({ ...overview, access, ...patch });
+		return getOfficeCatalog('test-session');
+	};
+
+	const confirmed = {
+		source_deployment_status: 'source_version_confirmed',
+		source_verified_at: 1800000000.125
+	};
+
+	it('uses the GET start time for expiration including time in transit', async () => {
+		const catalog = await load({ ...confirmed, source_valid_for_ms: 300000 });
+		const start = 125;
+		expect(officeDeploymentState(catalog, start, start + 500)).toEqual({
+			status: 'source_version_confirmed',
+			remaining: 299500
+		});
+		expect(officeDeploymentState(catalog, start, start + 300000)).toEqual({
+			status: 'expired_attestation',
+			remaining: 0
+		});
+		const spent = await load({ ...confirmed, source_valid_for_ms: 1 });
+		expect(officeDeploymentState(spent, start, start + 2).status).toBe('expired_attestation');
+	});
+
+	it('never confirms a deployment from legacy or offline evidence', async () => {
+		const legacy = await load(confirmed);
+		const offline = await load({
+			...confirmed,
+			source_valid_for_ms: 20000,
+			index: { ...overview.index, status: 'source_unavailable' }
+		});
+		for (const catalog of [legacy, offline]) {
+			expect(officeDeploymentState(catalog, 1, 2)).toEqual({ status: 'unverified', remaining: 0 });
+		}
+	});
+
+	it.each([0, -1, 300001, 0.5, null, '300000', true])(
+		'rejects an invalid verification duration',
+		async (source_valid_for_ms) => {
+			await expect(load({ ...confirmed, source_valid_for_ms })).rejects.toMatchObject({
+				status: 403
+			});
+		}
+	);
+
+	it('does not allow a duration without verified evidence', async () => {
+		await expect(load({ source_valid_for_ms: 5000 })).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('shows only the confirmed rights, independently of production verification', async () => {
+		const catalog = await load({
+			source_deployment_status: 'source_version_confirmed',
+			source_verified_at: 1800000000.125
+		});
+		expect(officeAccessState(catalog.access, 'inventory')).toBe('allowed');
+		expect(officeAccessState(catalog.access, 'sync')).toBe('allowed');
+		for (const right of ['portfolio', 'rollback', 'business_data', 'execute'] as const) {
+			expect(officeAccessState(catalog.access, right)).toBe('denied');
+		}
+	});
+
+	it('does not infer access from historical records on legacy servers', async () => {
+		const catalog = await load({ access: undefined, reviewed_systems: [historical] });
+		expect(catalog.permissions).toEqual(overview.permissions);
+		for (const right of ['inventory', 'portfolio', 'sync', 'rollback'] as const) {
+			expect(officeAccessState(catalog.access, right)).toBe('unknown');
+		}
+		expect(officeAccessState(catalog.access, 'business_data')).toBe('denied');
+		expect(officeAccessState(catalog.access, 'execute')).toBe('denied');
+	});
+
+	it('reports separate authorization even when the historical source is unavailable', async () => {
+		for (const reviewed_systems of [undefined, [], [historical]]) {
+			const result = await load({ access: { ...access, portfolio: true }, reviewed_systems });
+			expect(officeAccessState(result.access, 'portfolio')).toBe('allowed');
+		}
+		const refreshed = await load({ reviewed_systems: [] });
+		expect(officeAccessState(refreshed.access, 'portfolio')).toBe('denied');
+	});
+
+	it('distinguishes a current adjacent rollback grant from sync', async () => {
+		const permissions = { sync: false, rollback: true };
+		const catalog = await load({ access: { ...access, ...permissions }, permissions });
+		expect(officeAccessState(catalog.access, 'rollback')).toBe('allowed');
+		expect(officeAccessState(catalog.access, 'sync')).toBe('denied');
+	});
+
+	it.each([
+		{ access: null },
+		{ access: { ...access, inventory: false } },
+		{ access: { ...access, inventory: 'true' } },
+		{ access: { ...access, portfolio: undefined } },
+		{ access: { ...access, portfolio: 'false' } },
+		{ access: { ...access, sync: false } },
+		{ access: { ...access, rollback: true } },
+		{ access: { ...access, business_data: true } },
+		{ access: { ...access, execute: true } },
+		{ access: { ...access, execute: undefined } },
+		{ access: { ...access, extra: true } },
+		{ reviewed_systems: [historical] },
+		{ source_deployment_status: 'verified' },
+		{ source_deployment_status: 'expired_attestation', source_verified_at: 1800000000 },
+		{ source_deployment_status: 'source_version_confirmed', source_verified_at: 0 }
+	])('rejects missing or inconsistent rights and deployment evidence', async (patch) => {
+		await expect(load(patch)).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		{ ...overview.index, status: 'source_unavailable' },
+		{ ...overview.index, generation: 1, previous_generation: null },
+		{ ...overview.index, previous_generation: null }
+	])('rejects an unusable rollback grant', async (index) => {
+		const permissions = { sync: false, rollback: true };
+		await expect(
+			load({ access: { ...access, ...permissions }, permissions, index })
+		).rejects.toMatchObject({
+			status: 403
+		});
 	});
 });
 

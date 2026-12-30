@@ -167,6 +167,13 @@ async def describe(db, source, *, offline=False):
         except SourceFailure:
             status = 'damaged'
     rollback_eligible = not offline and len(versions) > 1 and same_release(versions[1], source)
+    if rollback_eligible:
+        try:
+            await verify_documents(db, versions[1])
+        except SourceFailure:
+            # Reject a damaged target before offering it. The write path still
+            # verifies the entire previous manifest under locks at commit time.
+            rollback_eligible = False
     return rollback_eligible, {
         'status': 'source_unavailable' if offline else status,
         'generation': current.generation,

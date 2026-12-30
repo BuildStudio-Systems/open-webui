@@ -3,6 +3,8 @@
 	import i18n from '$lib/i18n';
 	import {
 		getOfficeCatalog,
+		officeAccessState,
+		officeDeploymentState,
 		ThereRequestError,
 		type OfficeCatalog,
 		type OfficeUpdateReceipt
@@ -17,13 +19,26 @@
 		signal: AbortSignal
 	) => Promise<OfficeUpdateReceipt>;
 
-	const sourceLabels = {
+	const sourceLabels: Record<OfficeCatalog['source_deployment_status'], string> = {
 		source_version_confirmed: 'Deployed version verified',
 		unverified: 'Deployment unverified',
 		expired_attestation: 'Verification expired',
 		invalid_attestation: 'Invalid verification',
 		source_mismatch: 'Deployment mismatch',
 		unavailable: 'Verification unavailable'
+	};
+	const accessLabels = [
+		['inventory', 'View the business catalog'],
+		['portfolio', 'View historical sources for four systems'],
+		['sync', 'Manual index sync'],
+		['rollback', 'Restore the previous index generation'],
+		['business_data', 'Read business data'],
+		['execute', 'Run business actions']
+	] as const;
+	const accessStates = {
+		allowed: 'Access granted',
+		denied: 'Not available',
+		unknown: 'Access unverified'
 	};
 	const indexLabels: Record<OfficeCatalog['index']['status'], string> = {
 		ready: 'Index ready',
@@ -59,6 +74,9 @@
 	let receipt: OfficeUpdateReceipt['status'] | undefined;
 	let failed = false;
 	let operation: AbortController | undefined;
+	let verificationTimer: number | undefined;
+	let deployment: OfficeCatalog['source_deployment_status'] = 'unverified';
+	let secondsLeft = 0;
 
 	$: number = new Intl.NumberFormat($i18n.language);
 	$: date = new Intl.DateTimeFormat($i18n.language, {
@@ -68,6 +86,9 @@
 
 	function clear() {
 		operation?.abort();
+		window.clearTimeout(verificationTimer);
+		deployment = 'unverified';
+		secondsLeft = 0;
 		snapshot = null;
 		confirming = false;
 		busy = false;
@@ -85,6 +106,19 @@
 
 	const denied = (error: unknown) =>
 		error instanceof ThereRequestError && [401, 403, 404].includes(error.status);
+
+	function updateVerification(next: OfficeCatalog, requestedAt: number, signal: AbortSignal) {
+		if (!isCurrent(signal)) return;
+		const evidence = officeDeploymentState(next, requestedAt);
+		deployment = evidence.status;
+		secondsLeft = Math.ceil(evidence.remaining / 1000);
+		if (evidence.remaining > 0) {
+			verificationTimer = window.setTimeout(
+				() => updateVerification(next, requestedAt, signal),
+				evidence.remaining % 1000 || 1000
+			);
+		}
+	}
 
 	async function refresh(action?: 'sync' | 'rollback') {
 		if (busy || document.hidden) return;
@@ -129,8 +163,12 @@
 					}
 				}
 			}
+			const requestedAt = performance.now();
 			const next = await getOfficeCatalog(sessionToken, signal);
-			if (isCurrent(signal)) snapshot = next;
+			if (isCurrent(signal)) {
+				snapshot = next;
+				updateVerification(next, requestedAt, signal);
+			}
 		} catch (error) {
 			if (!isCurrent(signal)) return;
 			if (denied(error)) {
@@ -187,9 +225,7 @@
 	{#if snapshot}
 		{@const source = snapshot.source_catalog}
 		{@const index = snapshot.index}
-		{@const confirmed =
-			index.status !== 'source_unavailable' &&
-			snapshot.source_deployment_status === 'source_version_confirmed'}
+		{@const confirmed = deployment === 'source_version_confirmed'}
 		{#if index.status === 'source_unavailable' || index.status === 'damaged'}
 			<p
 				role={index.status === 'damaged' ? 'alert' : 'status'}
@@ -198,29 +234,76 @@
 				{$i18n.t(indexLabels[index.status])}
 			</p>
 		{/if}
-		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
-			<header class="flex flex-wrap items-start justify-between gap-3">
-				<div>
-					<h3 class="text-base font-semibold">
-						Finance · {$i18n.t('Source release')}
-						{source.version}
-					</h3>
-					{#if confirmed && snapshot.source_verified_at}
-						<p class={secondary}>
+		<section
+			data-office-access
+			class="min-w-0 space-y-3 break-words rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
+		>
+			<h3 class="text-base font-semibold">{$i18n.t('Source access and verification')}</h3>
+			<div
+				data-office-deployment={deployment}
+				class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-gray-50 px-3 py-2 dark:bg-gray-850"
+			>
+				<p class="min-w-0">
+					<span class="font-medium">Finance · {$i18n.t('Production version')}</span>
+					{#if confirmed}{source.version}{/if}
+				</p>
+				<p class="flex min-w-0 items-center gap-2 text-xs">
+					<span class="size-2 shrink-0 rounded-full {confirmed ? 'bg-emerald-500' : 'bg-amber-500'}"
+					></span>
+					{$i18n.t(sourceLabels[deployment])}
+				</p>
+				{#if confirmed && snapshot.source_verified_at}
+					<p class="{secondary} flex w-full flex-wrap justify-between gap-1">
+						<span>
 							{$i18n.t('Verified at')}
-							{date.format(snapshot.source_verified_at * 1000)}
-						</p>
-					{/if}
-				</div>
-				<span class="inline-flex items-center gap-2 text-xs">
-					<span class="size-2 rounded-full {confirmed ? 'bg-emerald-500' : 'bg-amber-500'}"></span>
-					{$i18n.t(
-						index.status === 'source_unavailable'
-							? 'Deployment unverified'
-							: (sourceLabels[snapshot.source_deployment_status] ?? 'Unknown')
-					)}
-				</span>
-			</header>
+							<time
+								data-office-verified
+								datetime={new Date(snapshot.source_verified_at * 1000).toISOString()}
+								>{date.format(snapshot.source_verified_at * 1000)}</time
+							>
+						</span>
+						<span data-office-valid-for aria-live="off" class="tabular-nums">
+							{$i18n.t('Verification expires in {{seconds}} s', { seconds: secondsLeft })}
+						</span>
+					</p>
+				{/if}
+			</div>
+			<h4 class="font-medium">{$i18n.t('Your current catalog access')}</h4>
+			<dl class="grid grid-cols-1 gap-x-6 gap-y-2 text-xs sm:grid-cols-2 sm:text-sm">
+				{#each accessLabels as [right, label]}
+					{@const state = officeAccessState(snapshot.access, right)}
+					<div
+						data-office-right={right}
+						data-access-state={state}
+						class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1"
+					>
+						<dt class="min-w-0">{$i18n.t(label)}</dt>
+						<dd
+							class="ms-auto font-medium {state === 'allowed'
+								? 'text-emerald-700 dark:text-emerald-400'
+								: state === 'unknown'
+									? 'text-amber-700 dark:text-amber-300'
+									: 'text-gray-500 dark:text-gray-400'}"
+						>
+							{$i18n.t(accessStates[state])}
+						</dd>
+					</div>
+				{/each}
+			</dl>
+			{#if snapshot.access?.portfolio && !snapshot.reviewed_systems?.length}
+				<p class={secondary}>{$i18n.t('No historical source records are available.')}</p>
+			{/if}
+			<p class="{secondary} border-t border-gray-100 pt-3 dark:border-gray-800">
+				{$i18n.t(
+					'Historical sources do not confirm live deployments. This catalog grants no access to business data or actions.'
+				)}
+			</p>
+		</section>
+		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
+			<h3 class="text-base font-semibold">
+				Finance · {$i18n.t('Source release')}
+				{source.version}
+			</h3>
 			<dl class="grid grid-cols-2 gap-4 sm:grid-cols-4">
 				{#each [['Source records', source.total], ['Eligible for navigation', source.navigation_candidates], ['Pending review', source.held], ['Executable actions', source.executable]] as [label, count]}
 					<div>

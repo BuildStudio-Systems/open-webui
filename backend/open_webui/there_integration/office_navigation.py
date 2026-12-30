@@ -66,7 +66,7 @@ class DatabaseAudit:
         return {'audit_ref': reference, 'event_sha256': digest, 'stored_at': stored, 'durable': True}
 
 
-async def locate(source, native, request_ref, query, connect, check):
+async def locate(source, native, query, connect, check, finalize):
     """A request reference is resolved by the trusted host, never by model arguments."""
     edition = await asyncio.to_thread(source.load)
     initial_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
@@ -83,13 +83,13 @@ async def locate(source, native, request_ref, query, connect, check):
             session.expires, session.received_at + 30, session.catalog_verified_at + 300,
             session.catalog_received_at + 300,
         )
-        recheck = native.prepare_release(request_ref, session, keys)
+        recheck = native.prepare_release(session, keys)
         return callable(recheck)
 
     result = await asyncio.to_thread(
         locator.locate,
         {'query': query},
-        lambda: native.request(request_ref),
+        native.request,
         confirm_release=confirm,
     )
     final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
@@ -107,8 +107,9 @@ async def locate(source, native, request_ref, query, connect, check):
                 verified = False
             if not verified:
                 return {'status': 'denied', 'hits': []}
+        await finalize()
     if result['hits']:
-        remaining = int((min(expires, initial_deadline, final_deadline) - time.time()) * 1000)
+        remaining = int((min(expires, initial_deadline, final_deadline, native.deadline) - time.time()) * 1000)
         if remaining < 1:
             raise index.SourceFailure('expired_session')
         result['valid_for_ms'] = min(remaining, 30000)

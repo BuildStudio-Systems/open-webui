@@ -131,30 +131,45 @@ async def employee_access(request, user, db, *, lock=False):
         reject(403)
 
 
+async def read_binding(binding, request, user):
+    try:
+        return await binding(request, user)
+    except HTTPException as error:
+        reject(403 if error.status_code in (401, 403, 404) else 503)
+    except Exception:
+        # Never expose private binding diagnostics, even when the owner is unavailable.
+        reject(503)
+
+
 async def employee_context(request, user):
     binding = getattr(request.app.state, 'office_binding', None)
     if not callable(binding):
         reject(404)
     async with get_async_db() as db:
         await employee_access(request, user, db)
+    from integrations.finance.office_locator.web_binding import BoundNavigation, FinanceBindingProvider
+
+    if type(binding) is not FinanceBindingProvider:
+        reject(403)
     try:
-        context = await binding(request, user)
-    except HTTPException as error:
-        reject(403 if error.status_code in (401, 403, 404) else 503)
-    except Exception:
-        # Never expose private binding diagnostics, even when the owner is unavailable.
-        reject(503)
-    if not isinstance(context, tuple) or len(context) != 2:
+        native = BoundNavigation(await read_binding(binding, request, user), user.id, user.role)
+    except ValueError:
         reject(403)
-    native, reference = context
-    if (
-        not callable(getattr(native, 'request', None))
-        or not callable(getattr(native, 'prepare_release', None))
-        or type(reference) is not str
-        or not 0 < len(reference) <= 256
-    ):
-        reject(403)
-    return native, reference
+
+    async def revalidate(db):
+        await employee_access(request, user, db, lock=True)
+        if binding is not getattr(request.app.state, 'office_binding', None):
+            reject(403)
+        if not native.refresh(await read_binding(binding, request, user)):
+            reject(403)
+
+    async def finalize():
+        # A local logout or a provider replacement may occur during Finance I/O.
+        await current_user(request, user)
+        if binding is not getattr(request.app.state, 'office_binding', None) or not native.valid():
+            reject(403)
+
+    return native, revalidate, finalize
 
 
 @router.get('/navigation')
@@ -162,14 +177,16 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
     """Availability only. No Finance route, lease or identity is returned here."""
     try:
         async with asyncio.timeout(8):
-            await employee_context(request, user)
+            native, revalidate, finalize = await employee_context(request, user)
             source = request.app.state.office_source
             edition = await asyncio.to_thread(source.load)
             deadline = await asyncio.to_thread(source.deployment_deadline, edition)
             async with get_async_db() as db:
                 await office_navigation.active(db, edition, lock=True)
-                await employee_access(request, user, db, lock=True)
-            if time.time() >= deadline:
+                await revalidate(db)
+            final = await asyncio.to_thread(source.deployment_deadline, edition)
+            await finalize()
+            if time.time() >= min(deadline, final):
                 reject(503)
             return {'available': True}
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
@@ -181,14 +198,14 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
     try:
         async with asyncio.timeout(8):
             # The trusted middleware maps this request to its native Finance session.
-            native, reference = await employee_context(request, user)
+            native, revalidate, finalize = await employee_context(request, user)
             result = await office_navigation.locate(
                 request.app.state.office_source,
                 native,
-                reference,
                 form.query,
                 get_async_db,
-                lambda db: employee_access(request, user, db, lock=True),
+                revalidate,
+                finalize,
             )
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
@@ -219,8 +236,8 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                 except (OSError, ValueError):
                     reviewed = []
             rollback_eligible, details = await index.describe(db, edition, offline=offline)
-            rights = await authorized(request, user, db, lock=True)
-            if extra in initial and extra in rights and reviewed:
+            rights = initial & await authorized(request, user, db, lock=True)
+            if extra in rights and reviewed:
                 projection['reviewed_systems'] = reviewed
             now = int(time.time())
             enabled = (
@@ -243,12 +260,20 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             await db.commit()
             if finalize:
                 finalize()
+            permissions = {
+                'sync': ('finance.sync', 'write') in rights,
+                'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
+            }
             return {
                 **projection,
                 'index': details,
-                'permissions': {
-                    'sync': ('finance.sync', 'write') in rights,
-                    'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
+                'permissions': permissions,
+                'access': {
+                    'inventory': True,
+                    'portfolio': extra in rights,
+                    **permissions,
+                    'business_data': False,
+                    'execute': False,
                 },
             }
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):

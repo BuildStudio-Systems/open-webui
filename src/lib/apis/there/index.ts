@@ -315,18 +315,31 @@ const registeredValidationSizes = [
 	{ cases: 45, samples: 270 }
 ] as const;
 
+const deploymentStatuses = [
+	'source_version_confirmed',
+	'unverified',
+	'expired_attestation',
+	'invalid_attestation',
+	'source_mismatch',
+	'unavailable'
+] as const;
+
+type OfficeAccess = {
+	inventory: true;
+	portfolio: boolean;
+	sync: boolean;
+	rollback: boolean;
+	business_data: false;
+	execute: false;
+};
+
 export type OfficeCatalog = {
 	status: 'ok';
 	system: 'finance';
 	source_catalog: OfficeCatalogInventory;
-	source_deployment_status:
-		| 'source_version_confirmed'
-		| 'unverified'
-		| 'expired_attestation'
-		| 'invalid_attestation'
-		| 'source_mismatch'
-		| 'unavailable';
+	source_deployment_status: (typeof deploymentStatuses)[number];
 	source_verified_at: number | null;
+	source_valid_for_ms?: number;
 	candidate_source_status?: 'verified' | 'absent' | 'unavailable';
 	candidate_catalogs: OfficeCatalogInventory[];
 	reviewed_systems?: OfficeReviewedSystem[];
@@ -352,6 +365,7 @@ export type OfficeCatalog = {
 		history?: OfficeIndexGeneration[];
 	};
 	permissions: { sync: boolean; rollback: boolean };
+	access?: OfficeAccess;
 };
 
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
@@ -480,6 +494,52 @@ const validCandidates = ({
 	);
 };
 
+const validOfficeAccess = ({
+	access,
+	permissions,
+	reviewed_systems,
+	index,
+	source_catalog
+}: OfficeCatalog) =>
+	access === undefined ||
+	(access?.inventory === true &&
+		typeof access.portfolio === 'boolean' &&
+		(access.portfolio || !reviewed_systems?.length) &&
+		access.sync === permissions.sync &&
+		access.rollback === permissions.rollback &&
+		(!access.rollback ||
+			(index.status !== 'source_unavailable' &&
+				index.previous_generation !== null &&
+				(!index.history || index.history[1]?.version === source_catalog.version))) &&
+		access.business_data === false &&
+		access.execute === false &&
+		Object.keys(access).length === 6);
+
+// Historical rows and a Web administrator role never imply an office grant.
+export function officeAccessState(access: OfficeAccess | undefined, right: keyof OfficeAccess) {
+	if (right === 'business_data' || right === 'execute') return 'denied';
+	if (access?.[right] === true) return 'allowed';
+	return access?.[right] === false ? 'denied' : 'unknown';
+}
+
+// Count from the start of this GET so network and parsing time consume the lease.
+export function officeDeploymentState(
+	catalog: OfficeCatalog,
+	requestedAt: number,
+	now = performance.now()
+): { status: OfficeCatalog['source_deployment_status']; remaining: number } {
+	const { source_deployment_status: status, source_valid_for_ms: duration } = catalog;
+	if (catalog.index.status === 'source_unavailable') {
+		return { status: 'unverified', remaining: 0 };
+	}
+	if (status !== 'source_version_confirmed') return { status, remaining: 0 };
+	if (duration === undefined) return { status: 'unverified', remaining: 0 };
+	const remaining = Math.floor(duration - (now - requestedAt));
+	return remaining > 0 && remaining <= duration
+		? { status, remaining }
+		: { status: 'expired_attestation', remaining: 0 };
+}
+
 export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	const result = await request<OfficeCatalog>(token, '/office/catalog', {
 		signal,
@@ -491,7 +551,13 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validInventory(result.source_catalog) ||
 		result.source_catalog.catalog_status !== 'released_source' ||
 		!validCandidates(result) ||
+		!deploymentStatuses.includes(result.source_deployment_status) ||
 		!validTime(result.source_verified_at) ||
+		(result.source_valid_for_ms !== undefined &&
+			(result.source_deployment_status !== 'source_version_confirmed' ||
+				!Number.isSafeInteger(result.source_valid_for_ms) ||
+				result.source_valid_for_ms <= 0 ||
+				result.source_valid_for_ms > 300000)) ||
 		!validReviews(result.reviewed_systems) ||
 		!validRetrieval(result.retrieval, result.source_catalog.version) ||
 		!validValidation(result.validation, result.source_catalog.version) ||
@@ -514,7 +580,8 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 			result.index.failures ?? 0
 		].every(isCount) ||
 		typeof result.permissions?.sync !== 'boolean' ||
-		typeof result.permissions?.rollback !== 'boolean'
+		typeof result.permissions?.rollback !== 'boolean' ||
+		!validOfficeAccess(result)
 	) {
 		throw new ThereRequestError(403, 'Catalog unavailable');
 	}

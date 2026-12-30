@@ -1,0 +1,291 @@
+"""Transactional released-source catalog. It confers no employee access."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from uuid import uuid4
+
+import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
+
+from open_webui.models.there import ThereOperation
+
+
+class Conflict(Exception):
+    pass
+
+
+class SourceFailure(Exception):
+    pass
+
+
+class RecordedFailure(SourceFailure):
+    pass
+
+
+class NotDue(Exception):
+    pass
+
+
+def table(name, *columns):
+    return sa.table(
+        'there_office_' + name,
+        *(sa.column(column, sa.JSON) if column in {'manifest', 'delta'} else sa.column(column) for column in columns),
+    )
+
+
+head = table('head', 'system', 'generation', 'failures', 'retry_at', 'next_check', 'paused')
+editions = table(
+    'edition', 'system', 'generation', 'version', 'revision', 'registry', 'digest', 'manifest', 'delta', 'updated_at'
+)
+documents = table('document', 'system', 'item', 'digest', 'payload')
+
+
+def fingerprint(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def edition_digest(system, version, revision, registry, manifest):
+    return fingerprint(
+        json.dumps(
+            [system, version, revision, registry, sorted(manifest.items())],
+            ensure_ascii=False,
+            separators=(',', ':'),
+        )
+    )
+
+
+def validate(row):
+    if (
+        type(row.manifest) is not dict
+        or not 0 < len(row.manifest) <= 10000
+        or any(
+            not key or len(key) > 256 or type(value) is not str or not re.fullmatch('[a-f0-9]{64}', value)
+            for key, value in row.manifest.items()
+        )
+        or type(row.delta) is not dict
+        or row.delta.keys() != {'added', 'changed', 'removed'}
+        or any(type(value) is not int or not 0 <= value <= 10000 for value in row.delta.values())
+    ):
+        raise SourceFailure('invalid_snapshot')
+    if row.digest != edition_digest(row.system, row.version, row.revision, row.registry, row.manifest):
+        raise SourceFailure('invalid_manifest')
+
+
+async def snapshot(db, system, generation):
+    if not generation:
+        return None
+    row = (
+        await db.execute(sa.select(editions).where(editions.c.system == system, editions.c.generation == generation))
+    ).one_or_none()
+    if row is None:
+        raise SourceFailure('missing_snapshot')
+    validate(row)
+    return row
+
+
+async def state(db, system):
+    value = (await db.execute(sa.select(head).where(head.c.system == system))).one_or_none()
+    if value is None:
+        raise SourceFailure('missing_head')
+    return value
+
+
+async def describe(db, source):
+    current = await state(db, source.system)
+    version = await snapshot(db, source.system, current.generation)
+    status = 'empty'
+    if current.failures:
+        status = 'failed'
+    elif version:
+        status = 'ready' if version.digest == source.digest else 'stale'
+    return {
+        'status': status,
+        'generation': current.generation,
+        'previous_generation': current.generation - 1 if current.generation > 1 else None,
+        'updated_at': version.updated_at if version else None,
+        'retry_at': None if current.paused else current.retry_at,
+        'failures': current.failures,
+        'paused': current.paused,
+        **(version.delta if version else {'added': 0, 'changed': 0, 'removed': 0}),
+    }
+
+
+async def _existing(db, system, manifest):
+    found = {}
+    # Bound statement size and fetch only exact versions referenced by the edition.
+    pairs = sorted(manifest.items())
+    for start in range(0, len(pairs), 250):
+        result = await db.execute(
+            sa.select(documents).where(
+                documents.c.system == system,
+                sa.tuple_(documents.c.item, documents.c.digest).in_(pairs[start : start + 250]),
+            )
+        )
+        for record in result:
+            if fingerprint(record.payload) != record.digest:
+                raise SourceFailure('invalid_document')
+            found[record.item] = record.digest
+    return found
+
+
+async def _ingest(db, system, source):
+    manifest = {entry.key: entry.digest for entry in source.documents}
+    if (
+        not manifest
+        or len(manifest) != len(source.documents)
+        or source.system != system
+        or source.digest != edition_digest(system, source.version, source.revision, source.registry, manifest)
+    ):
+        raise SourceFailure('invalid_source')
+    found = await _existing(db, system, manifest)
+    missing = []
+    for entry in source.documents:
+        if fingerprint(entry.data) != entry.digest:
+            raise SourceFailure('invalid_document')
+        if entry.key not in found:
+            missing.append(dict(system=system, item=entry.key, digest=entry.digest, payload=entry.data))
+    if missing:
+        await db.execute(sa.insert(documents), missing)
+    return manifest
+
+
+async def _prepare(db, system, source, current, rollback):
+    if rollback:
+        if current.generation <= 1:
+            raise Conflict()
+        previous = await snapshot(db, system, current.generation - 1)
+        if (previous.version, previous.revision, previous.registry) != (
+            source.version,
+            source.revision,
+            source.registry,
+        ):
+            raise Conflict()
+        manifest = previous.manifest
+        digest = previous.digest
+        if await _existing(db, system, manifest) != manifest:
+            raise SourceFailure('missing_document')
+    else:
+        manifest = await _ingest(db, system, source)
+        digest = source.digest
+    old = await snapshot(db, system, current.generation)
+    if old and old.digest == digest:
+        return current.generation
+    before = old.manifest if old else {}
+    delta = {
+        'added': len(manifest.keys() - before.keys()),
+        'removed': len(before.keys() - manifest.keys()),
+        'changed': sum(manifest[key] != before[key] for key in before.keys() & manifest.keys()),
+    }
+    generation = current.generation + 1
+    await db.execute(
+        sa.insert(editions).values(
+            system=system,
+            generation=generation,
+            version=source.version,
+            revision=source.revision,
+            registry=source.registry,
+            digest=digest,
+            manifest=manifest,
+            delta=delta,
+            updated_at=int(time.time()),
+        )
+    )
+    return generation
+
+
+async def _claim(db, condition, actor, request_id, operation, scope, automatic):
+    locked = await db.execute(sa.update(head).where(condition).values(generation=head.c.generation))
+    prior = (
+        await db.execute(
+            sa.select(ThereOperation).where(ThereOperation.user_id == actor, ThereOperation.request_id == request_id)
+        )
+    ).scalar_one_or_none()
+    if prior:
+        if prior.action != operation or prior.resource_id != scope:
+            raise Conflict()
+        if prior.state != 'succeeded':
+            raise RecordedFailure('previous_failure')
+        return False
+    if locked.rowcount != 1:
+        if automatic:
+            raise NotDue()
+        raise Conflict()
+    return True
+
+
+async def change(db, *, system, action, expected, request_id, actor, load, check, automatic=False):
+    """The head, immutable version, documents and audit share the same DB commit."""
+    if action not in {'sync', 'rollback'} or (automatic and action != 'sync'):
+        raise Conflict()
+    operation = 'office.catalog.' + action
+    scope = f'{system}:{expected}'
+    now = int(time.time())
+    condition = (head.c.system == system) & (head.c.generation == expected)
+    if automatic:
+        condition &= (head.c.next_check <= now) & head.c.paused.is_(False)
+    try:
+        if not await _claim(db, condition, actor, request_id, operation, scope, automatic):
+            await check()
+            return 'duplicate'
+        current = await state(db, system)
+        audit = ThereOperation(
+            id=str(uuid4()),
+            user_id=actor,
+            request_id=request_id,
+            resource_id=scope,
+            action=operation,
+            state='pending',
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(audit)
+        await db.flush()
+        try:
+            source = await load()
+            if source.system != system:
+                raise SourceFailure('wrong_system')
+            async with db.begin_nested():
+                generation = await _prepare(db, system, source, current, action == 'rollback')
+        except (SourceFailure, OSError, ValueError):
+            failures = current.failures + 1
+            retry = now + min(3600, 30 * (2 ** min(failures - 1, 7)))
+            audit.state, audit.error_code = 'failed', 'source_unavailable'
+            await db.execute(
+                sa.update(head)
+                .where(condition)
+                .values(
+                    failures=failures,
+                    retry_at=retry,
+                    next_check=retry,
+                )
+            )
+        else:
+            audit.state = 'succeeded'
+            await db.execute(
+                sa.update(head)
+                .where(condition)
+                .values(
+                    generation=generation,
+                    failures=0,
+                    retry_at=None,
+                    next_check=now + 300,
+                    paused=action == 'rollback',
+                )
+            )
+        audit.updated_at = int(time.time())
+        await check()
+        failed = audit.state == 'failed'
+        await db.commit()
+        if failed:
+            raise RecordedFailure('source_unavailable')
+        return 'applied' if generation != expected else 'unchanged'
+    except IntegrityError as exc:
+        await db.rollback()
+        raise Conflict() from exc
+    finally:
+        if db.in_transaction():
+            await db.rollback()

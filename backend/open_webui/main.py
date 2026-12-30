@@ -176,6 +176,7 @@ from open_webui.routers import (
     terminals,
     there,
     there_knowledge,
+    there_office,
     there_personal,
     tools,
     users,
@@ -469,7 +470,8 @@ async def lifespan(app: FastAPI):
     app.state.startup_complete = True
     await publish_event(app, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
 
-    yield
+    async with there_office.catalog_lifespan(app):
+        yield
 
     await publish_event(app, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
 
@@ -852,6 +854,7 @@ app.include_router(finance_intake.router, prefix='/api/v1/finance-intake', tags=
 from open_webui.routers.share_handoff import router as private_share_handoff_router
 app.include_router(private_share_handoff_router)
 app.include_router(there_knowledge.router, prefix='/api/v1/there', tags=['there'])
+app.include_router(there_office.router, prefix='/api/v1/there', tags=['there'])
 app.include_router(there_personal.router, prefix='/api/v1/there', tags=['there'])
 app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
 app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])

@@ -1,0 +1,316 @@
+"""THERE catalog administration. Employee navigation requires separate Finance authority."""
+
+import asyncio
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from open_webui import studio_identity as studio
+from open_webui.internal.db import get_async_db
+from open_webui.models.access_grants import AccessGrant
+from open_webui.models.there import ThereOperation
+from open_webui.there_integration import office_index as index
+from open_webui.there_integration import office_navigation
+from open_webui.utils.auth import get_verified_user, get_verified_user_by_token
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+log = logging.getLogger(__name__)
+SYSTEM = 'finance'
+AUTOMATIC = 'service:there-office-sync'
+
+
+class ChangeForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    expected_generation: int = Field(strict=True, ge=0, le=9_007_199_254_740_991)
+
+
+class LocateForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    query: str = Field(strict=True, min_length=1, max_length=160)
+
+
+def reject(status):
+    raise HTTPException(status, 'Catalog unavailable', headers={'Cache-Control': 'no-store'})
+
+
+async def private(response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Vary'] = 'Authorization, Cookie'
+
+
+router = APIRouter(prefix='/office', dependencies=[Depends(private)])
+
+
+async def grants(db, subject, *, lock=False):
+    query = select(AccessGrant.resource_id, AccessGrant.permission).where(
+        AccessGrant.resource_type == 'there_office',
+        AccessGrant.principal_type == 'user',
+        AccessGrant.principal_id == subject,
+        AccessGrant.resource_id.in_([
+            'finance.inventory', 'finance.sync', 'finance.rollback', 'portfolio.inventory', 'finance.locate',
+        ]),
+    )
+    if lock:
+        query = query.with_for_update(read=True)
+    return set((await db.execute(query)).tuples())
+
+
+async def current_user(request, user):
+    if not getattr(request.app.state, 'office_source', None):
+        reject(404)
+    bearer = request.headers.get('authorization', '')
+    token = bearer[7:] if bearer.lower().startswith('bearer ') else ''
+    if (
+        user.role not in ('admin', 'user')
+        or not token
+        or token.startswith('sk-')
+        or request.headers.get('x-api-key')
+        or user.id in ('*', AUTOMATIC)
+    ):
+        reject(403)
+    if studio.ENABLED:
+        identity = await studio.check(token, fresh=True)
+        if type(identity) is not dict or identity.get('external_id') != user.id or identity.get('role') != user.role:
+            reject(403)
+    else:
+        live = await get_verified_user_by_token(token, getattr(request.app.state, 'redis', None))
+        if live is None or live.id != user.id or live.role != user.role:
+            reject(403)
+
+
+async def authorized(request, user, db, action=None, *, lock=False):
+    if user.role != 'admin':
+        reject(403)
+    await current_user(request, user)
+    rights = await grants(db, user.id, lock=lock)
+    if ('finance.inventory', 'read') not in rights:
+        reject(403)
+    if action and ('finance.' + action, 'write') not in rights:
+        reject(403)
+    return rights
+
+
+async def employee_access(request, user, db, *, lock=False):
+    await current_user(request, user)
+    if ('finance.locate', 'read') not in await grants(db, user.id, lock=lock):
+        reject(403)
+
+
+async def employee_context(request, user):
+    binding = getattr(request.app.state, 'office_binding', None)
+    if not callable(binding):
+        reject(404)
+    async with get_async_db() as db:
+        await employee_access(request, user, db)
+    context = await binding(request, user)
+    if not isinstance(context, tuple) or len(context) != 2:
+        reject(403)
+    native, reference = context
+    if (
+        not callable(getattr(native, 'request', None))
+        or not callable(getattr(native, 'confirm_release', None))
+        or type(reference) is not str
+        or not 0 < len(reference) <= 256
+    ):
+        reject(403)
+    return native, reference
+
+
+@router.get('/navigation')
+async def navigation(request: Request, user=Depends(get_verified_user)):
+    """Availability only. No Finance route, lease or identity is returned here."""
+    try:
+        async with asyncio.timeout(8):
+            await employee_context(request, user)
+            source = request.app.state.office_source
+            edition = await asyncio.to_thread(source.load)
+            deadline = await asyncio.to_thread(source.deployment_deadline, edition)
+            async with get_async_db() as db:
+                await office_navigation.active(db, edition, lock=True)
+                await employee_access(request, user, db, lock=True)
+            if time.time() >= deadline:
+                reject(503)
+            return {'available': True}
+    except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
+        reject(503)
+
+
+@router.post('/locate')
+async def locate(request: Request, form: LocateForm, user=Depends(get_verified_user)):
+    try:
+        async with asyncio.timeout(8):
+            # The trusted middleware maps this request to its native Finance session.
+            native, reference = await employee_context(request, user)
+            result = await office_navigation.locate(
+                request.app.state.office_source,
+                native,
+                reference,
+                form.query,
+                get_async_db,
+                lambda db: employee_access(request, user, db, lock=True),
+            )
+    except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
+        reject(503)
+    if result['status'] == 'denied':
+        reject(403)
+    return result
+
+
+@router.get('/catalog')
+async def catalog(request: Request, user=Depends(get_verified_user)):
+    try:
+        async with get_async_db() as db:
+            initial = await authorized(request, user, db)
+            source = request.app.state.office_source
+            offline = False
+            try:
+                edition = await asyncio.to_thread(source.load)
+                projection = await asyncio.to_thread(source.describe, edition)
+            except (OSError, ValueError):
+                edition, projection = source.last_inventory()
+                offline = True
+            details = await index.describe(db, edition)
+            if offline:
+                details['status'] = 'source_unavailable'
+            if details['retry_at'] and (
+                not getattr(request.app.state, 'office_automatic', False)
+                or ('finance.sync', 'write') not in await grants(db, AUTOMATIC)
+            ):
+                details['retry_at'] = None
+            extra = ('portfolio.inventory', 'read')
+            reviewed = []
+            if extra in initial:
+                try:
+                    reviewed = await asyncio.to_thread(source.reviewed_systems)
+                except (OSError, ValueError):
+                    reviewed = []
+            rights = await authorized(request, user, db, lock=True)
+            if extra in initial and extra in rights and reviewed:
+                projection['reviewed_systems'] = reviewed
+            now = int(time.time())
+            db.add(
+                ThereOperation(
+                    id=str(uuid4()),
+                    user_id=user.id,
+                    request_id=str(uuid4()),
+                    resource_id=SYSTEM,
+                    action='office.catalog.read',
+                    state='prepared',
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await db.commit()
+            return {
+                **projection,
+                'index': details,
+                'permissions': {
+                    'sync': ('finance.sync', 'write') in rights,
+                    'rollback': not offline and ('finance.rollback', 'write') in rights and details['generation'] > 1,
+                },
+            }
+    except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
+        reject(503)
+
+
+async def change(request, user, form, request_id, action):
+    try:
+        async with get_async_db() as db:
+            await authorized(request, user, db, action)
+            source = request.app.state.office_source
+
+            async def check():
+                await authorized(request, user, db, action, lock=True)
+
+            result = await index.change(
+                db,
+                system=SYSTEM,
+                action=action,
+                expected=form.expected_generation,
+                request_id=str(request_id),
+                actor=user.id,
+                check=check,
+                load=lambda: asyncio.to_thread(source.load),
+            )
+            return {'status': result}
+    except index.Conflict:
+        reject(409)
+    except index.RecordedFailure:
+        raise HTTPException(422, 'catalog_update_failed', headers={'Cache-Control': 'no-store'}) from None
+    except (SQLAlchemyError, index.SourceFailure):
+        reject(503)
+
+
+@router.post('/catalog/sync')
+async def sync(request: Request, form: ChangeForm, idempotency_key: UUID = Header(), user=Depends(get_verified_user)):
+    return await change(request, user, form, idempotency_key, 'sync')
+
+
+@router.post('/catalog/rollback')
+async def rollback(
+    request: Request, form: ChangeForm, idempotency_key: UUID = Header(), user=Depends(get_verified_user)
+):
+    return await change(request, user, form, idempotency_key, 'rollback')
+
+
+async def tick(source):
+    async with get_async_db() as db:
+
+        async def check():
+            if ('finance.sync', 'write') not in await grants(db, AUTOMATIC, lock=True):
+                raise index.NotDue()
+
+        current = await index.state(db, SYSTEM)
+        if current.paused or current.next_check > time.time():
+            return
+        await check()
+        return await index.change(
+            db,
+            system=SYSTEM,
+            action='sync',
+            expected=current.generation,
+            automatic=True,
+            request_id=str(uuid4()),
+            actor=AUTOMATIC,
+            check=check,
+            load=lambda: asyncio.to_thread(source.load),
+        )
+
+
+async def synchronize(source):
+    while True:
+        try:
+            await tick(source)
+        except index.NotDue:
+            pass
+        except Exception:
+            log.warning('Office catalog sync deferred')
+        await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def catalog_lifespan(app):
+    root = os.environ.get('THERE_OFFICE_CATALOG_ROOT')
+    task = None
+    app.state.office_source = None
+    app.state.office_automatic = False
+    if root:
+        from integrations.knowledge_catalog.source import FinanceSource
+
+        app.state.office_source = FinanceSource(root, attest=getattr(app.state, 'office_attest', None))
+        if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
+            app.state.office_automatic = True
+            task = asyncio.create_task(synchronize(app.state.office_source))
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        app.state.office_source = None
+        app.state.office_automatic = False

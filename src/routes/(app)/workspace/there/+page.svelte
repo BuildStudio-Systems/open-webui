@@ -5,6 +5,8 @@
 	import { user } from '$lib/stores';
 	import ThereWiki from '$lib/components/workspace/ThereWiki.svelte';
 	import TherePersonalHistory from '$lib/components/workspace/TherePersonalHistory.svelte';
+	import ThereOfficeCatalog from '$lib/components/workspace/ThereOfficeCatalog.svelte';
+	import ThereOfficeNavigation from '$lib/components/workspace/ThereOfficeNavigation.svelte';
 	import {
 		activateThereSkill,
 		createThereDocument,
@@ -20,6 +22,10 @@
 		getThereFaq,
 		getThereFaqEntry,
 		getThereOperations,
+		getOfficeCatalog,
+		hasOfficeNavigation,
+		updateOfficeCatalog,
+		ThereRequestError,
 		getTherePapers,
 		getThereSkill,
 		getThereStatus,
@@ -46,9 +52,11 @@
 		type ThereSkillDetail
 	} from '$lib/apis/there';
 
-	type Section = 'knowledge' | 'skills' | 'research' | 'status' | 'personal' | 'admin-history';
+	type Section = 'knowledge' | 'skills' | 'research' | 'status' | 'personal' | 'admin-history' | 'office' | 'navigation';
 	const sections: { id: Section; label: string }[] = [
 		{ id: 'knowledge', label: '知识' },
+		{ id: 'navigation', label: 'Find a Finance page' },
+		{ id: 'office', label: 'Business catalog' },
 		{ id: 'personal', label: '个人问答' },
 		{ id: 'admin-history', label: '管理员调取' },
 		{ id: 'skills', label: '技能' },
@@ -64,6 +72,8 @@
 	let section: Section = 'knowledge';
 	let errors: Record<Section, string> = {
 		knowledge: '',
+		office: '',
+		navigation: '',
 		skills: '',
 		research: '',
 		status: '',
@@ -139,6 +149,66 @@
 	let paperKnowledgeId = '';
 	let selectedUrlKnowledge = '';
 	const intents = new Map<string, { signature: string; key: string }>();
+	let officeAccess = false;
+	let navigationAccess = false;
+	let officeProbe: AbortController | undefined;
+	let workspaceMounted = false;
+
+	function hideOfficeCatalog() {
+		officeAccess = false;
+		if (section === 'office') selectSection('knowledge');
+	}
+
+	function hideNavigation() {
+		navigationAccess = false;
+		if (section === 'navigation') selectSection('knowledge');
+	}
+
+	// Workspace roles alone do not confer access to the business catalog.
+	function probeOfficeAccess(userId?: string, role?: string) {
+		officeProbe?.abort();
+		hideOfficeCatalog();
+		hideNavigation();
+		if (!userId || !localStorage.token) return;
+		const token = localStorage.token;
+		const controller = new AbortController();
+		officeProbe = controller;
+		const current = () => !controller.signal.aborted && token === localStorage.token;
+		hasOfficeNavigation(token, controller.signal).then((available) => {
+			if (current()) navigationAccess = available;
+		}).catch(() => {});
+		if (role === 'admin') {
+			getOfficeCatalog(token, controller.signal).then(() => {
+				if (current()) officeAccess = true;
+			}).catch(() => {});
+		}
+	}
+
+	$: if (workspaceMounted) probeOfficeAccess($user?.id, $user?.role);
+	$: visibleSections = sections.filter((item) =>
+		(item.id !== 'admin-history' || $user?.role === 'admin') &&
+		(item.id !== 'office' || officeAccess) &&
+		(item.id !== 'navigation' || navigationAccess)
+	);
+
+	function submitOfficeUpdate(
+		action: 'sync' | 'rollback',
+		generation: number,
+		signal: AbortSignal
+	) {
+		const name = `office-${action}`;
+		return writeIntent(name, [$user?.id, generation], async (key) => {
+			try {
+				return await updateOfficeCatalog(localStorage.token, action, generation, key, signal);
+			} catch (error) {
+				if (error instanceof ThereRequestError && error.catalogUpdateFailed &&
+					intents.get(name)?.key === key) {
+					intents.delete(name);
+				}
+				throw error;
+			}
+		});
+	}
 
 	$: canManageKnowledge =
 		$user?.role === 'admin' || Boolean($user?.permissions?.workspace?.knowledge);
@@ -861,8 +931,10 @@
 		if (value === 'research' && !papersLoaded) loadPapers();
 	}
 	onMount(() => {
+		workspaceMounted = true;
 		loadStatus();
 		loadKnowledge();
+		return () => officeProbe?.abort();
 	});
 </script>
 
@@ -878,7 +950,7 @@
 		aria-label="{$i18n.t("THERE 能力分类")}"
 		class="flex gap-1 overflow-x-auto border-b border-gray-100 pb-2 dark:border-gray-800"
 	>
-		{#each sections.filter((item) => item.id !== 'admin-history' || $user?.role === 'admin') as item}
+		{#each visibleSections as item}
 			<button
 				type="button"
 				aria-pressed={section === item.id}
@@ -914,6 +986,14 @@
 		{#key section}<TherePersonalHistory />{/key}
 	{:else if section === 'admin-history' && $user?.role === 'admin'}
 		{#key section}<TherePersonalHistory admin={true} />{/key}
+	{:else if section === 'office'}
+		{#if officeAccess}
+			<ThereOfficeCatalog onDenied={hideOfficeCatalog} submit={submitOfficeUpdate} />
+		{/if}
+	{:else if section === 'navigation'}
+		{#if navigationAccess}
+			<ThereOfficeNavigation onDenied={hideNavigation} />
+		{/if}
 	{:else if section === 'knowledge'}
 		<p
 			class="rounded-xl bg-gray-50 px-4 py-3 text-sm leading-6 text-gray-600 dark:bg-gray-850 dark:text-gray-300"

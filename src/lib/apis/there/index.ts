@@ -130,6 +130,19 @@ const detailMessage = (detail: unknown): string | null => {
 };
 const intentHeaders = (key: string) => ({ 'Idempotency-Key': key });
 
+export class ThereRequestError extends Error {
+	constructor(
+		public readonly status: number,
+		message: string
+	) {
+		super(message);
+	}
+
+	get catalogUpdateFailed() {
+		return this.status === 422 && this.message === 'catalog_update_failed';
+	}
+}
+
 const request = async <T>(token: string, path: string, init: RequestInit = {}): Promise<T> => {
 	const headers = new Headers(init.headers);
 	headers.set('Accept', 'application/json');
@@ -152,10 +165,259 @@ const request = async <T>(token: string, path: string, init: RequestInit = {}): 
 				: response.status === 403
 					? '当前账号没有执行此操作的权限。'
 					: `请求未完成（${response.status}），请稍后重试。`);
-		throw new Error(message);
+		throw new ThereRequestError(response.status, message);
 	}
 	return response.status === 204 ? (undefined as T) : response.json();
 };
+
+export const hasOfficeNavigation = async (token: string, signal: AbortSignal) => {
+	const result = await request<{ available: boolean }>(token, '/office/navigation', {
+		signal,
+		redirect: 'error'
+	});
+	return result?.available === true;
+};
+
+type OfficePage = {
+	entry: string;
+	labels: { zh: string; en: string; ja: string };
+};
+
+type NavigationReply = {
+	status: 'located' | 'clarify' | 'unavailable';
+	version: string;
+	stage: string;
+	executable: false;
+	valid_for_ms?: number;
+	hits: (OfficePage & { id: string; executable: false })[];
+};
+
+export type OfficeMatches = {
+	status: NavigationReply['status'];
+	hits: OfficePage[];
+	expires: number;
+};
+
+const validPageLabel = (label: string) =>
+	typeof label === 'string' &&
+	label.trim().length > 0 &&
+	label.length <= 160 &&
+	!/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label);
+
+export async function locateOfficePage(
+	token: string,
+	query: string,
+	signal: AbortSignal
+): Promise<OfficeMatches> {
+	const started = performance.now();
+	const result = await request<NavigationReply>(token, '/office/locate', {
+		method: 'POST',
+		body: JSON.stringify({ query }),
+		redirect: 'error',
+		signal
+	});
+	if (
+		result?.version !== '576' ||
+		result.stage !== 'released_source_catalog' ||
+		result.executable !== false ||
+		!Array.isArray(result.hits) ||
+		!['located', 'clarify', 'unavailable'].includes(result.status) ||
+		(result.status === 'located' && result.hits.length !== 1) ||
+		(result.status === 'unavailable' && result.hits.length !== 0) ||
+		result.hits.length > 3
+	)
+		throw new ThereRequestError(403, 'Navigation unavailable');
+	if (!result.hits.length) return { status: 'unavailable', hits: [], expires: 0 };
+	const lease = result.valid_for_ms;
+	if (
+		typeof lease !== 'number' ||
+		!Number.isFinite(lease) ||
+		lease <= 0 ||
+		lease > 30_000 ||
+		started + lease <= performance.now() ||
+		signal.aborted
+	)
+		throw new ThereRequestError(403, 'Navigation unavailable');
+	const hits = result.hits.map((row) => {
+		if (
+			row?.executable !== false ||
+			typeof row.entry !== 'string' ||
+			!/^#\/[a-z0-9-]{1,120}$/.test(row.entry) ||
+			row.id !== 'finance.formal576.web.' + row.entry.slice(2) ||
+			![row.labels?.zh, row.labels?.en, row.labels?.ja].every(validPageLabel)
+		)
+			throw new ThereRequestError(403, 'Navigation unavailable');
+		const { zh, en, ja } = row.labels;
+		return { entry: row.entry, labels: { zh, en, ja } };
+	});
+	return { status: result.status, hits, expires: started + lease };
+}
+
+export type OfficeCatalogInventory = {
+	version: string;
+	catalog_status: 'released_source' | 'candidate';
+	total: number;
+	by_channel: { web: number; api: number; protocol: number; action: number };
+	navigation_candidates: number;
+	held: number;
+	reviewed_held_relations: number;
+	executable: number;
+};
+
+export type OfficeReviewedSystem = {
+	system: 'share' | 'order' | 'slot' | 'web';
+	source_status: 'published_source' | 'pending_review' | 'unverified';
+	release: string | null;
+	observed_date: string | null;
+	published_records: number;
+	pending_records: number;
+	version_difference: 'unverified';
+	locatable: false;
+	viewable: false;
+	executable: false;
+};
+
+export type OfficeCatalog = {
+	status: 'ok';
+	system: 'finance';
+	source_catalog: OfficeCatalogInventory;
+	source_deployment_status:
+		| 'source_version_confirmed'
+		| 'unverified'
+		| 'expired_attestation'
+		| 'invalid_attestation'
+		| 'source_mismatch'
+		| 'unavailable';
+	source_verified_at: number | null;
+	candidate_catalogs: OfficeCatalogInventory[];
+	reviewed_systems?: OfficeReviewedSystem[];
+	retrieval?: {
+		scope: 'isolated_fixture';
+		version: '576';
+		method: 'hybrid';
+		cases: number;
+		samples: number;
+		top1: number;
+		top3: number;
+		p95_ms: number;
+		measured_on: string;
+	};
+	index: {
+		status: 'ready' | 'stale' | 'failed' | 'empty' | 'source_unavailable';
+		generation: number;
+		updated_at: number | null;
+		previous_generation: number | null;
+		added: number;
+		changed: number;
+		removed: number;
+		retry_at?: number | null;
+		failures?: number;
+		paused?: boolean;
+	};
+	permissions: { sync: boolean; rollback: boolean };
+};
+
+const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const validRetrieval = (result: OfficeCatalog['retrieval'], version: string) =>
+	result === undefined ||
+	(result?.scope === 'isolated_fixture' &&
+		result.method === 'hybrid' &&
+		result.version === '576' &&
+		result.version === version &&
+		[result.cases, result.samples, result.top1, result.top3].every(isCount) &&
+		result.cases > 0 &&
+		result.cases <= result.samples &&
+		result.top1 <= result.top3 &&
+		result.top3 <= result.samples &&
+		Number.isFinite(result.p95_ms) &&
+		result.p95_ms >= 0 &&
+		typeof result.measured_on === 'string' &&
+		/^\d{4}-\d{2}-\d{2}$/.test(result.measured_on));
+const validReview = (row: OfficeReviewedSystem) =>
+	['share', 'order', 'slot', 'web'].includes(row?.system) &&
+	['published_source', 'pending_review', 'unverified'].includes(row.source_status) &&
+	row.version_difference === 'unverified' &&
+	row.locatable === false &&
+	row.viewable === false &&
+	row.executable === false &&
+	isCount(row.published_records) &&
+	isCount(row.pending_records) &&
+	(row.release === null ||
+		(typeof row.release === 'string' && /^[a-zA-Z0-9._-]{1,96}$/.test(row.release))) &&
+	(row.observed_date === null ||
+		(typeof row.observed_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.observed_date)));
+
+const validReviews = (rows?: OfficeReviewedSystem[]) =>
+	rows === undefined ||
+	(Array.isArray(rows) &&
+		rows.length <= 4 &&
+		rows.every(validReview) &&
+		new Set(rows.map((row) => row.system)).size === rows.length);
+
+const validTime = (seconds: number | null) =>
+	seconds === null || (Number.isFinite(seconds) && seconds > 0 && seconds < 1e12);
+const validInventory = (row: OfficeCatalogInventory) =>
+	typeof row?.version === 'string' &&
+	[
+		row.total,
+		row.navigation_candidates,
+		row.held,
+		row.reviewed_held_relations,
+		row.executable,
+		row.by_channel?.web,
+		row.by_channel?.api,
+		row.by_channel?.protocol,
+		row.by_channel?.action
+	].every(isCount);
+
+export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
+	const result = await request<OfficeCatalog>(token, '/office/catalog', { signal });
+	if (
+		result?.status !== 'ok' ||
+		result.system !== 'finance' ||
+		!validInventory(result.source_catalog) ||
+		result.source_catalog.catalog_status !== 'released_source' ||
+		!Array.isArray(result.candidate_catalogs) ||
+		result.candidate_catalogs.some(
+			(row) => !validInventory(row) || row.catalog_status !== 'candidate'
+		) ||
+		!validTime(result.source_verified_at) ||
+		!validReviews(result.reviewed_systems) ||
+		!validRetrieval(result.retrieval, result.source_catalog.version) ||
+		(result.source_deployment_status === 'source_version_confirmed') !==
+			(result.source_verified_at !== null) ||
+		!isCount(result.index?.generation) ||
+		!['ready', 'stale', 'failed', 'empty', 'source_unavailable'].includes(result.index.status) ||
+		!validTime(result.index.updated_at) ||
+		!validTime(result.index.retry_at ?? null) ||
+		(result.index.previous_generation !== null && !isCount(result.index.previous_generation)) ||
+		![
+			result.index.added,
+			result.index.changed,
+			result.index.removed,
+			result.index.failures ?? 0
+		].every(isCount) ||
+		typeof result.permissions?.sync !== 'boolean' ||
+		typeof result.permissions?.rollback !== 'boolean'
+	) {
+		throw new ThereRequestError(403, 'Catalog unavailable');
+	}
+	return result;
+};
+
+export const updateOfficeCatalog = (
+	token: string,
+	action: 'sync' | 'rollback',
+	generation: number,
+	key: string,
+	signal?: AbortSignal
+) =>
+	request<unknown>(token, `/office/catalog/${action}`, {
+		method: 'POST',
+		headers: intentHeaders(key),
+		body: JSON.stringify({ expected_generation: generation }),
+		signal
+	});
 
 const identifier = (id: string) => encodeURIComponent(id);
 

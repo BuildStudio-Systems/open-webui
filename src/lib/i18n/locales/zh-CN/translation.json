@@ -3480,6 +3480,8 @@
   "Candidate release": "候选版本",
   "Candidate records": "候选记录",
   "Source unavailable. Showing the last verified catalog only.": "来源不可用，仅显示上次核验的目录。",
+  "The 586 candidate source could not be verified and has been isolated. The 576 release source catalog is unaffected.": "586 候选来源无法核验，已隔离。576 正式源码目录不受影响。",
+  "Index data is missing or damaged. Affected pages cannot be located. Check the source. Missing entries can be synced again. Damaged entries require a controlled restore.": "索引内容缺失或损坏，受影响的页面无法定位。请检查来源，缺失项可重新同步，损坏项需受控恢复。",
   "Historical release": "历史版本",
   "Source unverified": "来源待核验",
   "Other system sources": "其他系统的来源",

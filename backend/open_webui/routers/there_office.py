@@ -137,13 +137,19 @@ async def employee_context(request, user):
         reject(404)
     async with get_async_db() as db:
         await employee_access(request, user, db)
-    context = await binding(request, user)
+    try:
+        context = await binding(request, user)
+    except HTTPException as error:
+        reject(403 if error.status_code in (401, 403, 404) else 503)
+    except Exception:
+        # Never expose private binding diagnostics, even when the owner is unavailable.
+        reject(503)
     if not isinstance(context, tuple) or len(context) != 2:
         reject(403)
     native, reference = context
     if (
         not callable(getattr(native, 'request', None))
-        or not callable(getattr(native, 'confirm_release', None))
+        or not callable(getattr(native, 'prepare_release', None))
         or type(reference) is not str
         or not 0 < len(reference) <= 256
     ):

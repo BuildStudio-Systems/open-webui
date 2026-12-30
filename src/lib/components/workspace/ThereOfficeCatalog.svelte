@@ -20,12 +20,14 @@
 		source_mismatch: 'Deployment mismatch',
 		unavailable: 'Verification unavailable'
 	};
-	const indexLabels = {
+	const indexLabels: Record<OfficeCatalog['index']['status'], string> = {
 		ready: 'Index ready',
 		stale: 'Index out of date',
 		failed: 'Index update failed',
 		empty: 'No index',
-		source_unavailable: 'Source unavailable. Showing the last verified catalog only.'
+		source_unavailable: 'Source unavailable. Showing the last verified catalog only.',
+		damaged:
+			'Index data is missing or damaged. Affected pages cannot be located. Check the source. Missing entries can be synced again. Damaged entries require a controlled restore.'
 	};
 	const reviewLabels = {
 		published_source: 'Historical release',
@@ -153,12 +155,12 @@
 		{@const confirmed =
 			index.status !== 'source_unavailable' &&
 			snapshot.source_deployment_status === 'source_version_confirmed'}
-		{#if index.status === 'source_unavailable'}
+		{#if index.status === 'source_unavailable' || index.status === 'damaged'}
 			<p
-				role="status"
+				role={index.status === 'damaged' ? 'alert' : 'status'}
 				class="rounded-xl bg-amber-50 p-3 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300"
 			>
-				{$i18n.t(indexLabels.source_unavailable)}
+				{$i18n.t(indexLabels[index.status])}
 			</p>
 		{/if}
 		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
@@ -214,7 +216,7 @@
 		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
 			<header class="flex flex-wrap items-center justify-between gap-2">
 				<h3 class="text-base font-semibold">{$i18n.t('Index generation')} {index.generation}</h3>
-				{#if index.status !== 'source_unavailable'}
+				{#if index.status !== 'source_unavailable' && index.status !== 'damaged'}
 					<span class="text-xs font-medium">{$i18n.t(indexLabels[index.status])}</span>
 				{/if}
 			</header>
@@ -332,16 +334,27 @@
 				</dl>
 			</section>
 		{/if}
-		{#each snapshot.candidate_catalogs as candidate}
-			<aside
-				class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-gray-50 px-4 py-3 dark:bg-gray-850"
+		{#if snapshot.candidate_source_status === 'unavailable' && index.status !== 'source_unavailable'}
+			<p
+				role="status"
+				class="rounded-xl bg-amber-50 p-3 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300"
 			>
-				<h3 class="font-medium">Finance · {$i18n.t('Candidate release')} {candidate.version}</h3>
-				<span class={secondary}
-					>{$i18n.t('Candidate records')} · {number.format(candidate.total)}</span
+				{$i18n.t(
+					'The 586 candidate source could not be verified and has been isolated. The 576 release source catalog is unaffected.'
+				)}
+			</p>
+		{:else if index.status !== 'source_unavailable'}
+			{#each snapshot.candidate_catalogs as candidate}
+				<aside
+					class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-gray-50 px-4 py-3 dark:bg-gray-850"
 				>
-			</aside>
-		{/each}
+					<h3 class="font-medium">Finance · {$i18n.t('Candidate release')} {candidate.version}</h3>
+					<span class={secondary}
+						>{$i18n.t('Candidate records')} · {number.format(candidate.total)}</span
+					>
+				</aside>
+			{/each}
+		{/if}
 		{#if snapshot.reviewed_systems?.length}
 			<section class="space-y-2 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
 				<h3 class="text-base font-semibold">{$i18n.t('Other system sources')}</h3>

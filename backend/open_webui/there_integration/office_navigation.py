@@ -20,14 +20,16 @@ audit = sa.table(
 )
 
 
-async def active(db, edition, *, lock=False):
+async def active(db, edition, *, lock=False, keys=()):
     query = sa.select(index.head).where(index.head.c.system == 'finance')
     if lock:
         query = query.with_for_update(read=True)
     head = (await db.execute(query)).one()
-    snapshot = await index.snapshot(db, 'finance', head.generation)
+    snapshot = await index.snapshot(db, 'finance', head.generation, lock=lock)
     if not snapshot or head.failures or snapshot.digest != edition.digest:
         raise index.SourceFailure('unconfirmed_index')
+    if keys:
+        await index.verify_documents(db, snapshot, keys=keys, lock=lock)
     return head.generation
 
 
@@ -76,14 +78,16 @@ async def locate(source, native, request_ref, query, connect, check):
     recorder = DatabaseAudit(connect, generation)
     locator = source.locator(edition, recorder)
     expires = 0
+    recheck = None
 
     def confirm(session, keys):
-        nonlocal expires
+        nonlocal expires, recheck
         expires = min(
             session.expires, session.received_at + 30, session.catalog_verified_at + 300,
             session.catalog_received_at + 300,
         )
-        return native.confirm_release(request_ref, session, keys)
+        recheck = native.prepare_release(request_ref, session, keys)
+        return callable(recheck)
 
     result = await asyncio.to_thread(
         locator.locate,
@@ -93,9 +97,19 @@ async def locate(source, native, request_ref, query, connect, check):
     )
     final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
     async with connect() as db:
-        if generation != await active(db, edition, lock=True):
+        keys = tuple(hit['id'] for hit in result['hits'])
+        if generation != await active(db, edition, lock=True, keys=keys):
             raise index.SourceFailure('index_changed')
         await check(db)
+        if keys:
+            # Changes in Finance can race the final Web access check. Never release
+            # twice. Verify the existing receipt while the selected rows are locked.
+            try:
+                verified = callable(recheck) and await asyncio.to_thread(recheck) is True
+            except Exception:
+                verified = False
+            if not verified:
+                return {'status': 'denied', 'hits': []}
     if result['hits']:
         remaining = int((min(expires, initial_deadline, final_deadline) - time.time()) * 1000)
         if remaining < 1:

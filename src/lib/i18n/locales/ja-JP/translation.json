@@ -3456,6 +3456,8 @@
   "Candidate release": "候補バージョン",
   "Candidate records": "候補項目",
   "Source unavailable. Showing the last verified catalog only.": "ソースを取得できないため、前回確認したカタログのみを表示しています。",
+  "The 586 candidate source could not be verified and has been isolated. The 576 release source catalog is unaffected.": "586 の候補ソースは検証できなかったため隔離しました。576 の正式版ソースカタログに影響はありません。",
+  "Index data is missing or damaged. Affected pages cannot be located. Check the source. Missing entries can be synced again. Damaged entries require a controlled restore.": "索引の内容が欠落しているか破損しているため、該当するページを検索できません。ソースを確認してください。欠落した項目は再同期できます。破損した項目は所定の手順で復元する必要があります。",
   "Historical release": "過去のリリース",
   "Source unverified": "ソース未確認",
   "Other system sources": "他システムのソース",

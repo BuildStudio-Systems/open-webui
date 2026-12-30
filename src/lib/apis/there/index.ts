@@ -277,6 +277,15 @@ export type OfficeReviewedSystem = {
 	executable: false;
 };
 
+const indexStatuses = [
+	'ready',
+	'stale',
+	'failed',
+	'empty',
+	'source_unavailable',
+	'damaged'
+] as const;
+
 export type OfficeCatalog = {
 	status: 'ok';
 	system: 'finance';
@@ -289,6 +298,7 @@ export type OfficeCatalog = {
 		| 'source_mismatch'
 		| 'unavailable';
 	source_verified_at: number | null;
+	candidate_source_status?: 'verified' | 'absent' | 'unavailable';
 	candidate_catalogs: OfficeCatalogInventory[];
 	reviewed_systems?: OfficeReviewedSystem[];
 	retrieval?: {
@@ -303,7 +313,7 @@ export type OfficeCatalog = {
 		measured_on: string;
 	};
 	index: {
-		status: 'ready' | 'stale' | 'failed' | 'empty' | 'source_unavailable';
+		status: (typeof indexStatuses)[number];
 		generation: number;
 		updated_at: number | null;
 		previous_generation: number | null;
@@ -370,6 +380,33 @@ const validInventory = (row: OfficeCatalogInventory) =>
 		row.by_channel?.action
 	].every(isCount);
 
+const validCandidates = ({
+	candidate_source_status: status,
+	candidate_catalogs: rows
+}: OfficeCatalog) => {
+	if (!Array.isArray(rows)) return false;
+	if (status === 'absent' || status === 'unavailable') return rows.length === 0;
+	if (!rows.every((row) => validInventory(row) && row.catalog_status === 'candidate')) return false;
+	if (status === undefined) return true;
+	if (status !== 'verified' || rows.length !== 1) return false;
+	const [row] = rows;
+	const { web, api, protocol, action } = row.by_channel;
+	return (
+		row.version === '586' &&
+		row.total === 51 &&
+		row.held === 51 &&
+		row.navigation_candidates === 0 &&
+		row.executable === 0 &&
+		row.reviewed_held_relations === 0 &&
+		Object.keys(row.by_channel).length === 4 &&
+		web === 12 &&
+		api === 22 &&
+		protocol === 12 &&
+		action === 5 &&
+		web + api + protocol + action === row.total
+	);
+};
+
 export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	const result = await request<OfficeCatalog>(token, '/office/catalog', { signal });
 	if (
@@ -377,17 +414,15 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		result.system !== 'finance' ||
 		!validInventory(result.source_catalog) ||
 		result.source_catalog.catalog_status !== 'released_source' ||
-		!Array.isArray(result.candidate_catalogs) ||
-		result.candidate_catalogs.some(
-			(row) => !validInventory(row) || row.catalog_status !== 'candidate'
-		) ||
+		!validCandidates(result) ||
 		!validTime(result.source_verified_at) ||
 		!validReviews(result.reviewed_systems) ||
 		!validRetrieval(result.retrieval, result.source_catalog.version) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
 		!isCount(result.index?.generation) ||
-		!['ready', 'stale', 'failed', 'empty', 'source_unavailable'].includes(result.index.status) ||
+		!indexStatuses.includes(result.index.status) ||
+		(result.index.paused !== undefined && typeof result.index.paused !== 'boolean') ||
 		!validTime(result.index.updated_at) ||
 		!validTime(result.index.retry_at ?? null) ||
 		(result.index.previous_generation !== null && !isCount(result.index.previous_generation)) ||

@@ -139,6 +139,75 @@ describe('Finance employee navigation', () => {
 });
 
 describe('THERE business catalog', () => {
+	const candidate = {
+		...overview.candidate_catalogs[0],
+		total: 51,
+		held: 51,
+		navigation_candidates: 0,
+		by_channel: { web: 12, api: 22, protocol: 12, action: 5 }
+	};
+
+	it.each(['absent', 'unavailable'] as const)(
+		'keeps the released source visible when candidate evidence is %s',
+		async (candidate_source_status) => {
+			const data = { ...overview, candidate_source_status, candidate_catalogs: [] };
+			setup(data);
+			expect(await getOfficeCatalog('test-session')).toEqual(data);
+		}
+	);
+
+	it('accepts verified candidate evidence even when the employee index is damaged', async () => {
+		const data = {
+			...overview,
+			candidate_source_status: 'verified',
+			candidate_catalogs: [candidate],
+			index: { ...overview.index, status: 'damaged' },
+			permissions: { sync: false, rollback: false }
+		};
+		setup(data);
+		expect(await getOfficeCatalog('test-session')).toEqual(data);
+	});
+
+	it.each([
+		{ total: 50 },
+		{ held: 50 },
+		{ navigation_candidates: 1 },
+		{ executable: 1 },
+		{ reviewed_held_relations: 1 },
+		{ by_channel: { ...candidate.by_channel, api: 23 } },
+		{ by_channel: { ...candidate.by_channel, web: 11, protocol: 13 } },
+		{ by_channel: { ...candidate.by_channel, api: 21, action: 6 } },
+		{ by_channel: { ...candidate.by_channel, extra: 1 } }
+	])('rejects incorrect counts in the verified 586 inventory', async (patch) => {
+		setup({
+			...overview,
+			candidate_source_status: 'verified',
+			candidate_catalogs: [{ ...candidate, ...patch }]
+		});
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		{ candidate_source_status: 'unknown' },
+		{ candidate_source_status: null, candidate_catalogs: [] },
+		{ candidate_source_status: 'unavailable' },
+		{ candidate_source_status: 'absent' },
+		{ candidate_source_status: 'verified', candidate_catalogs: [] },
+		{
+			candidate_source_status: 'verified',
+			candidate_catalogs: [candidate, candidate]
+		},
+		{
+			candidate_source_status: 'verified',
+			candidate_catalogs: [{ ...candidate, version: '576' }]
+		},
+		{ index: { ...overview.index, status: 'unknown' } },
+		{ index: { ...overview.index, status: 'damaged', paused: 'false' } }
+	])('rejects inconsistent candidate counts or index state', async (patch) => {
+		setup({ ...overview, ...patch });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	const retrieval = {
 		scope: 'isolated_fixture',
 		version: '576',

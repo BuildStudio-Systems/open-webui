@@ -3468,6 +3468,8 @@
   "Candidate release": "Candidate release",
   "Candidate records": "Candidate records",
   "Source unavailable. Showing the last verified catalog only.": "Source unavailable. Showing the last verified catalog only.",
+  "The 586 candidate source could not be verified and has been isolated. The 576 release source catalog is unaffected.": "The 586 candidate source could not be verified and has been isolated. The 576 release source catalog is unaffected.",
+  "Index data is missing or damaged. Affected pages cannot be located. Check the source. Missing entries can be synced again. Damaged entries require a controlled restore.": "Index data is missing or damaged. Affected pages cannot be located. Check the source. Missing entries can be synced again. Damaged entries require a controlled restore.",
   "Historical release": "Historical release",
   "Source unverified": "Source unverified",
   "Other system sources": "Other system sources",

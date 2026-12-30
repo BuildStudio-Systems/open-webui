@@ -75,12 +75,13 @@ def validate(row):
         raise SourceFailure('invalid_manifest')
 
 
-async def snapshot(db, system, generation):
+async def snapshot(db, system, generation, *, lock=False):
     if not generation:
         return None
-    row = (
-        await db.execute(sa.select(editions).where(editions.c.system == system, editions.c.generation == generation))
-    ).one_or_none()
+    query = sa.select(editions).where(editions.c.system == system, editions.c.generation == generation)
+    if lock:
+        query = query.with_for_update(read=True)
+    row = (await db.execute(query)).one_or_none()
     if row is None:
         raise SourceFailure('missing_snapshot')
     validate(row)
@@ -102,6 +103,11 @@ async def describe(db, source):
         status = 'failed'
     elif version:
         status = 'ready' if version.digest == source.digest else 'stale'
+    if version:
+        try:
+            await verify_documents(db, version)
+        except SourceFailure:
+            status = 'damaged'
     return {
         'status': status,
         'generation': current.generation,
@@ -114,22 +120,34 @@ async def describe(db, source):
     }
 
 
-async def _existing(db, system, manifest):
+async def _existing(db, system, manifest, *, lock=False):
     found = {}
     # Bound statement size and fetch only exact versions referenced by the edition.
     pairs = sorted(manifest.items())
     for start in range(0, len(pairs), 250):
-        result = await db.execute(
-            sa.select(documents).where(
-                documents.c.system == system,
-                sa.tuple_(documents.c.item, documents.c.digest).in_(pairs[start : start + 250]),
-            )
+        query = sa.select(documents).where(
+            documents.c.system == system,
+            sa.tuple_(documents.c.item, documents.c.digest).in_(pairs[start : start + 250]),
         )
+        if lock:
+            query = query.with_for_update(read=True)
+        result = await db.execute(query)
         for record in result:
-            if fingerprint(record.payload) != record.digest:
+            if type(record.payload) is not str or fingerprint(record.payload) != record.digest:
                 raise SourceFailure('invalid_document')
             found[record.item] = record.digest
     return found
+
+
+async def verify_documents(db, version, *, keys=None, lock=False):
+    """Check the inventory on admin reads, and only authorized hits on employee reads."""
+    manifest = version.manifest
+    if keys is not None:
+        if any(key not in manifest for key in keys):
+            raise SourceFailure('unregistered_document')
+        manifest = {key: manifest[key] for key in keys}
+    if await _existing(db, version.system, manifest, lock=lock) != manifest:
+        raise SourceFailure('missing_document')
 
 
 async def _ingest(db, system, source):
@@ -141,7 +159,7 @@ async def _ingest(db, system, source):
         or source.digest != edition_digest(system, source.version, source.revision, source.registry, manifest)
     ):
         raise SourceFailure('invalid_source')
-    found = await _existing(db, system, manifest)
+    found = await _existing(db, system, manifest, lock=True)
     missing = []
     for entry in source.documents:
         if fingerprint(entry.data) != entry.digest:
@@ -166,8 +184,7 @@ async def _prepare(db, system, source, current, rollback):
             raise Conflict()
         manifest = previous.manifest
         digest = previous.digest
-        if await _existing(db, system, manifest) != manifest:
-            raise SourceFailure('missing_document')
+        await verify_documents(db, previous, lock=True)
     else:
         manifest = await _ingest(db, system, source)
         digest = source.digest

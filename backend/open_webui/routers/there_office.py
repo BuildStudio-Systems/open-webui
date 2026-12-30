@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from open_webui import studio_identity as studio
 from open_webui.internal.db import get_async_db
 from open_webui.models.access_grants import AccessGrant
@@ -43,7 +45,21 @@ async def private(response: Response):
     response.headers['Vary'] = 'Authorization, Cookie'
 
 
-router = APIRouter(prefix='/office', dependencies=[Depends(private)])
+class OfficeRoute(APIRoute):
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def handle(request):
+            try:
+                return await original(request)
+            except RequestValidationError:
+                # FastAPI otherwise includes raw input in its validation response.
+                reject(422)
+
+        return handle
+
+
+router = APIRouter(prefix='/office', dependencies=[Depends(private)], route_class=OfficeRoute)
 
 
 async def grants(db, subject, *, lock=False):
@@ -78,7 +94,21 @@ async def current_user(request, user):
         if type(identity) is not dict or identity.get('external_id') != user.id or identity.get('role') != user.role:
             reject(403)
     else:
-        live = await get_verified_user_by_token(token, getattr(request.app.state, 'redis', None))
+        from open_webui.utils.auth import decode_token
+
+        # Native Web logout writes an expiring JTI to Redis. Without that
+        # store a valid signature alone cannot establish current authority.
+        redis = getattr(request.app.state, 'redis', None)
+        if not redis:
+            reject(503)
+        claims = decode_token(token)
+        if (
+            type(claims) is not dict or type(claims.get('jti')) is not str or not claims['jti']
+            or type(claims.get('iat')) is not int or type(claims.get('exp')) is not int
+            or not claims['iat'] <= time.time() < claims['exp']
+        ):
+            reject(403)
+        live = await get_verified_user_by_token(token, redis)
         if live is None or live.id != user.id or live.role != user.role:
             reject(403)
 

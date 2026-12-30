@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import i18n from '$lib/i18n';
 	import {
+		financeRollbackPreview,
 		getOfficeCatalog,
 		hasOfficeReviewSource,
 		officeAccessState,
@@ -140,6 +141,7 @@
 
 	function clearOperations() {
 		focusEpoch++;
+		confirming = false;
 		portfolioConfirm = undefined;
 		window.clearTimeout(operationsTimer);
 		operations = undefined;
@@ -195,7 +197,9 @@
 		if (action === 'sync' && (confirming || portfolioConfirm)) return;
 		if (
 			action === 'rollback' &&
-			((target ? portfolioConfirm !== target || !portfolioRollbackPreview(target) : !confirming) ||
+			((target
+				? portfolioConfirm !== target || !portfolioRollbackPreview(target)
+				: !confirming || !snapshot || !financeRollbackPreview(snapshot)) ||
 				prior?.index?.previous_generation == null ||
 				prior.index.status === 'source_unavailable')
 		)
@@ -360,6 +364,7 @@
 	{#if snapshot}
 		{@const source = snapshot.source_catalog}
 		{@const index = snapshot.index}
+		{@const rollback = financeRollbackPreview(snapshot)}
 		{@const confirmed = deployment === 'source_version_confirmed'}
 		{#if index.status === 'source_unavailable' || index.status === 'damaged'}
 			<p
@@ -633,7 +638,7 @@
 				{#if !snapshot.permissions.sync && !snapshot.permissions.rollback}
 					<span>{$i18n.t('Read only')}</span>
 				{/if}
-				{#if snapshot.permissions.rollback && index.status !== 'source_unavailable'}
+				{#if rollback}
 					<button
 						type="button"
 						class={button}
@@ -654,16 +659,35 @@
 					</button>
 				{/if}
 			</div>
-			{#if confirming && snapshot.permissions.rollback && index.previous_generation != null}
+			{#if confirming && rollback}
 				<div
 					data-office-rollback
+					data-office-from={rollback.from}
+					data-office-to={rollback.to}
 					class="flex flex-wrap items-center gap-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-850"
 				>
 					<p class="w-full break-words font-medium">
 						{$i18n.t('Restore the index from generation {{generation}}?', {
-							generation: index.previous_generation
+							generation: rollback.to
 						})}
 					</p>
+					<p class="w-full break-words">
+						{$i18n.t('Current generation {{current}} · Restore from {{target}}', {
+							current: rollback.from,
+							target: rollback.to
+						})}
+					</p>
+					<p class="{secondary} w-full">
+						Finance {rollback.version} ·
+						<time datetime={new Date(rollback.updated * 1000).toISOString()}
+							>{date.format(rollback.updated * 1000)}</time
+						>
+					</p>
+					<div class="flex w-full flex-wrap gap-x-3 gap-y-1 tabular-nums" data-office-preview>
+						<span>{$i18n.t('Added')} {number.format(rollback.added)}</span>
+						<span>{$i18n.t('Changed')} {number.format(rollback.changed)}</span>
+						<span>{$i18n.t('Removed')} {number.format(rollback.removed)}</span>
+					</div>
 					<p class="{secondary} w-full">
 						{$i18n.t(
 							'Restoring the index pauses automatic sync until the next successful manual sync.'

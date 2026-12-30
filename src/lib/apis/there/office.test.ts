@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	financeRollbackPreview,
 	getOfficeCatalog,
 	officeAccessState,
 	officeDeploymentState,
@@ -625,11 +626,55 @@ describe('Finance source access and verification', () => {
 		expect(officeAccessState(refreshed.access, 'portfolio')).toBe('denied');
 	});
 
+	const adjacent = {
+		...overview.index,
+		generation: 2,
+		previous_generation: 1,
+		history: [2, 1].map((generation) => ({
+			generation,
+			version: '576',
+			updated_at: overview.index.updated_at + (generation - 2) * 60,
+			matches_source: generation === 2,
+			added: 1,
+			changed: 0,
+			removed: 0
+		}))
+	};
 	it('distinguishes a current adjacent rollback grant from sync', async () => {
 		const permissions = { sync: false, rollback: true };
-		const catalog = await load({ access: { ...access, ...permissions }, permissions });
+		const catalog = await load({ access: { ...access, ...permissions }, permissions, index: adjacent });
 		expect(officeAccessState(catalog.access, 'rollback')).toBe('allowed');
 		expect(officeAccessState(catalog.access, 'sync')).toBe('denied');
+		expect(financeRollbackPreview(catalog)).toEqual({
+			from: 2, to: 1, version: '576', updated: adjacent.history[1].updated_at,
+			added: 0, changed: 0, removed: 1
+		});
+	});
+
+	it.each([
+		{ history: undefined },
+		{ status: 'damaged' },
+		{ status: 'empty' },
+		{ updated_at: adjacent.updated_at - 1 },
+		{ added: 3 },
+		{ removed: 2 },
+		{ changed: 1 },
+		{ history: [{ ...adjacent.history[0], version: '586' }, adjacent.history[1]] }
+	])('withholds Finance rollback without a consistent current edition', async (patch) => {
+		const permissions = { sync: true, rollback: true };
+		const catalog = await load({
+			access: { ...access, ...permissions }, permissions, index: { ...adjacent, ...patch }
+		});
+		expect(catalog.permissions).toEqual({ sync: true, rollback: false });
+		expect(catalog.access?.rollback).toBe(false);
+		expect(financeRollbackPreview(catalog)).toBeUndefined();
+	});
+
+	it('withholds Finance rollback when an older server omits the access decision', async () => {
+		const permissions = { sync: false, rollback: true };
+		const result = await load({ access: undefined, permissions, index: adjacent });
+		expect(result.permissions.rollback).toBe(false);
+		expect(financeRollbackPreview(result)).toBeUndefined();
 	});
 
 	it.each([

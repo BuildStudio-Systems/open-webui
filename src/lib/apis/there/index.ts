@@ -538,13 +538,11 @@ export function hasOfficeReviewSource(row: OfficeReviewedSystem) {
 
 // The destination is always the immediate predecessor of the observed head.
 // A rollback creates a new generation and reverses the current generation's delta.
-export function portfolioRollbackPreview(row: OfficeReviewedSystem) {
-	const index = row.index;
+function rollbackPair(index?: OfficeCatalog['index']) {
 	const [head, target] = index?.history ?? [];
 	if (
 		!index ||
-		!row.permissions?.rollback ||
-		!hasOfficeReviewSource(row) ||
+		index.status === 'source_unavailable' ||
 		index.status === 'damaged' ||
 		index.status === 'empty' ||
 		!head ||
@@ -558,17 +556,38 @@ export function portfolioRollbackPreview(row: OfficeReviewedSystem) {
 		head.removed !== index.removed
 	)
 		return;
-	const date = officeReviewDate(target.version);
-	if (!date) return;
 	return {
-		system: row.system,
+		head,
+		target,
 		from: head.generation,
 		to: target.generation,
-		date,
 		added: head.removed,
 		changed: head.changed,
 		removed: head.added
 	};
+}
+
+export function financeRollbackPreview(catalog: OfficeCatalog) {
+	const pair = rollbackPair(catalog.index);
+	if (
+		!pair ||
+		catalog.permissions.rollback !== true ||
+		catalog.access?.rollback !== true ||
+		pair.head.version !== catalog.source_catalog.version ||
+		pair.target.version !== catalog.source_catalog.version
+	)
+		return;
+	const { target, from, to, added, changed, removed } = pair;
+	return { from, to, version: target.version, updated: target.updated_at, added, changed, removed };
+}
+
+export function portfolioRollbackPreview(row: OfficeReviewedSystem) {
+	const pair = rollbackPair(row.index);
+	if (!pair || !row.permissions?.rollback || !hasOfficeReviewSource(row)) return;
+	const { target, from, to, added, changed, removed } = pair;
+	const date = officeReviewDate(target.version);
+	if (!date) return;
+	return { system: row.system, from, to, date, added, changed, removed };
 }
 
 // A historical summary can be displayed without any permission to maintain its index.
@@ -737,6 +756,10 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		(!result.access?.inventory || !validOperations(result.operations))
 	) {
 		delete result.operations;
+	}
+	if (result.permissions.rollback && !financeRollbackPreview(result)) {
+		result.permissions.rollback = false;
+		if (result.access) result.access.rollback = false;
 	}
 	for (const row of result.reviewed_systems ?? []) {
 		restrictPortfolioIndex(row, result.access?.portfolio);

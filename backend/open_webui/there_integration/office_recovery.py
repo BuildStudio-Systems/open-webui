@@ -2,9 +2,13 @@
 
 import hashlib
 import json
-from dataclasses import dataclass
+import re
+import time
+from dataclasses import asdict, dataclass
 
 import sqlalchemy as sa
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from open_webui.models.access_grants import AccessGrant
 from open_webui.models.there import ThereOperation
@@ -12,21 +16,77 @@ from open_webui.there_integration import office_index as index
 from open_webui.there_integration.office_navigation import audit
 
 SYSTEMS = ('finance', 'order', 'share', 'slot', 'web')
+FORMAT = 'there-office-logical-copy-v2'
+MAX_LIFETIME = 900
+MAX_BYTES = 8192
 
 
 @dataclass(frozen=True, repr=False)
-class Checkpoint:
-    """Internal comparison only. Independent custody and currency must be supplied by the owner."""
+class RecoveryWindow:
+    """Get this authorization and verification key from a trusted owner, never from the copy.
 
-    digest: str
-    generations: tuple[int, ...]
-    documents: int
-    receipts: int
-    lookup_events: int
+    The externally approved release digest covers [FORMAT, generations, releases]
+    in canonical JSON. Each release is the active version, revision, registry and
+    edition digest, or null for a known empty generation. Do not learn it from
+    the received payload. The registration must be current for each reopening.
+    """
+
+    run_id: str
+    release_sha256: str
+    source_cluster: str
+    target_cluster: str
+    issued_at: int
+    expires_at: int
+    public_key: bytes
 
 
 def _encode(value):
     return json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False, separators=(',', ':')).encode()
+
+
+def _hex(value, length=64):
+    return type(value) is str and re.fullmatch('[0-9a-f]{' + str(length) + '}', value)
+
+
+def _authorize(window):
+    if (
+        type(window) is not RecoveryWindow
+        or not _hex(window.run_id, 32)
+        or not all(_hex(v) for v in (window.source_cluster, window.target_cluster, window.release_sha256))
+        or window.source_cluster == window.target_cluster
+        or type(window.public_key) is not bytes
+        or len(window.public_key) != 32
+        or type(window.issued_at) is not int
+        or type(window.expires_at) is not int
+        or not 0 < window.issued_at < window.expires_at <= 253402300799
+        or window.expires_at - window.issued_at > MAX_LIFETIME
+    ):
+        raise index.SourceFailure('invalid_recovery_window')
+    if not window.issued_at <= time.time() < window.expires_at:
+        raise index.SourceFailure('inactive_recovery_window')
+
+
+async def cluster_id(db):
+    """Opaque PG cluster identity. Missing read access must fail closed, never grant it here."""
+    identifier = await db.scalar(sa.text('SELECT system_identifier::text FROM pg_catalog.pg_control_system()'))
+    if type(identifier) is not str or not re.fullmatch('[1-9][0-9]{0,19}', identifier):
+        raise index.SourceFailure('missing_cluster_identity')
+    return index.fingerprint('there-office-pg:' + identifier)
+
+
+async def _require_ungranted(db):
+    # A verifier seeing only a filtered subset cannot attest the absence of grants.
+    if await db.scalar(sa.text("SELECT pg_catalog.row_security_active('access_grant'::regclass)")) is not False:
+        raise index.SourceFailure('unverified_catalog_grants')
+    if await db.scalar(sa.select(sa.exists().where(AccessGrant.resource_type == 'there_office'))) is not False:
+        raise index.SourceFailure('restored_catalog_grants')
+
+
+async def _scope(db):
+    values = (await db.execute(sa.text('SELECT pg_catalog.current_database(), pg_catalog.current_schema()'))).one()
+    if not all(type(value) is str and value for value in values):
+        raise index.SourceFailure('missing_catalog_scope')
+    return tuple(values)
 
 
 def _include(stream, kind, row):
@@ -38,21 +98,26 @@ async def _history(db, stream, heads):
     table = index.editions
     generations = dict.fromkeys(SYSTEMS, 0)
     previous = {}
+    releases = dict.fromkeys(SYSTEMS)
     rows = await db.stream(sa.select(table).order_by(table.c.system, table.c.generation))
     async for row in rows.yield_per(20):
         index.validate(row)
         name = row.system
         if (
-            name not in generations or row.generation != generations[name] + 1
+            name not in generations
+            or type(row.generation) is not int
+            or row.generation != generations[name] + 1
             or row.delta != index.difference(previous.get(name, {}), row.manifest)
         ):
             raise index.SourceFailure('inconsistent_catalog_history')
         await index.verify_documents(db, row)
         generations[name] = row.generation
+        releases[name] = dict(version=row.version, revision=row.revision, registry=row.registry, digest=row.digest)
         previous[name] = row.manifest
         _include(stream, 'edition', row)
     if generations != heads:
         raise index.SourceFailure('inconsistent_catalog_heads')
+    return releases
 
 
 async def _documents(db, stream):
@@ -60,10 +125,7 @@ async def _documents(db, stream):
     rows = await db.stream(sa.select(table).order_by(table.c.system, table.c.item, table.c.digest))
     count = 0
     async for row in rows.yield_per(100):
-        if (
-            row.system not in SYSTEMS or type(row.payload) is not str
-            or index.fingerprint(row.payload) != row.digest
-        ):
+        if row.system not in SYSTEMS or type(row.payload) is not str or index.fingerprint(row.payload) != row.digest:
             raise index.SourceFailure('invalid_catalog_document')
         _include(stream, 'document', row)
         count += 1
@@ -80,45 +142,108 @@ async def _receipts(db, stream, generation):
     events = 0
     rows = await db.stream(sa.select(audit).order_by(audit.c.id))
     async for row in rows.yield_per(100):
-        if not 0 < row.generation <= generation or hashlib.sha256(_encode(row.event)).hexdigest() != row.event_sha256:
+        if (
+            type(row.generation) is not int
+            or not 0 < row.generation <= generation
+            or hashlib.sha256(_encode(row.event)).hexdigest() != row.event_sha256
+        ):
             raise index.SourceFailure('invalid_catalog_audit')
         _include(stream, 'event', row)
         events += 1
     return receipts, events
 
 
-async def _checkpoint(db, *, restored):
+async def _checkpoint(db, window, *, restored):
     """Use a dedicated clean session on a quiesced source or isolated restored copy."""
     if db.in_transaction() or db.get_bind().dialect.name != 'postgresql':
         raise index.SourceFailure('dedicated_postgresql_session_required')
-    stream = hashlib.sha256(b'there-office-checkpoint-v1\n')
+    _authorize(window)
+    stream = hashlib.sha256(FORMAT.encode() + b'\n')
     async with db.begin():
         await db.execute(sa.text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
-        if restored and await db.scalar(
-            sa.select(sa.exists().where(AccessGrant.resource_type == 'there_office'))
-        ):
-            raise index.SourceFailure('restored_catalog_grants')
+        if await cluster_id(db) != (window.target_cluster if restored else window.source_cluster):
+            raise index.SourceFailure('wrong_recovery_cluster')
+        # The two clusters must also agree on the logical database and schema.
+        scope = await _scope(db)
+        _include(stream, 'scope', scope)
+        if restored:
+            await _require_ungranted(db)
         rows = (await db.execute(sa.select(index.head).order_by(index.head.c.system).limit(6))).all()
         if tuple(row.system for row in rows) != SYSTEMS:
             raise index.SourceFailure('unexpected_catalog_heads')
         heads = {}
         for row in rows:
+            if (
+                type(row.generation) is not int
+                or type(row.paused) is not bool
+                or type(row.failures) is not int
+                or type(row.next_check) is not int
+                or (row.retry_at is not None and type(row.retry_at) is not int)
+            ):
+                raise index.SourceFailure('invalid_head')
             await index.state(db, row.system)
             heads[row.system] = row.generation
             _include(stream, 'head', row)
-        await _history(db, stream, heads)
+        releases = await _history(db, stream, heads)
+        if hashlib.sha256(_encode([FORMAT, heads, releases])).hexdigest() != window.release_sha256:
+            raise index.SourceFailure('unexpected_recovery_release')
         documents = await _documents(db, stream)
         receipts, events = await _receipts(db, stream, heads['finance'])
-    return Checkpoint(stream.hexdigest(), tuple(heads.values()), documents, receipts, events)
+    _authorize(window)
+    context = asdict(window)
+    del context['public_key']
+    return scope, _encode(
+        {
+            'format': FORMAT,
+            'window': context,
+            'digest': stream.hexdigest(),
+            'generations': heads,
+            'releases': releases,
+            'documents': documents,
+            'receipts': receipts,
+            'lookup_events': events,
+        }
+    )
 
 
-async def checkpoint(db):
-    """Collect a source checkpoint for independent storage before the controlled dump."""
-    return await _checkpoint(db, restored=False)
+async def checkpoint(db, window):
+    """Submit the canonical bytes for owner review, detached signing and external digest storage."""
+    _, payload = await _checkpoint(db, window, restored=False)
+    return payload
 
 
-async def verify_copy(db, independent):
-    """The caller obtains the expected checkpoint out of band. This never enables access."""
-    if type(independent) is not Checkpoint or await _checkpoint(db, restored=True) != independent:
+async def verify_copy(db, payload, signature, *, window, expected_sha256):
+    """Reopen an isolated copy. The owner supplies the current window and digest out of band.
+
+    Never parse supplied JSON or trust embedded identities. Exact canonical bytes also
+    reject duplicate/extra fields, non-finite numbers, and bool/int/float substitution.
+    A pass is point-in-time evidence only. No authorization is issued or persisted.
+    """
+    _authorize(window)
+    if (
+        type(payload) is not bytes
+        or not 0 < len(payload) <= MAX_BYTES
+        or type(signature) is not bytes
+        or len(signature) != 64
+        or not _hex(expected_sha256)
+        or hashlib.sha256(payload).hexdigest() != expected_sha256
+    ):
+        raise index.SourceFailure('invalid_recovery_evidence')
+    try:
+        Ed25519PublicKey.from_public_bytes(window.public_key).verify(signature, payload)
+    except (ValueError, InvalidSignature):
+        raise index.SourceFailure('invalid_recovery_signature') from None
+    scope, actual = await _checkpoint(db, window, restored=True)
+    if actual != payload:
         raise index.SourceFailure('catalog_copy_mismatch')
+    # The previous snapshot cannot see a grant added while scanning documents.
+    # Use a fresh transaction and repeat the target check after pool checkout.
+    async with db.begin():
+        await db.execute(sa.text('SET TRANSACTION READ ONLY'))
+        if await cluster_id(db) != window.target_cluster:
+            raise index.SourceFailure('wrong_recovery_cluster')
+        if await _scope(db) != scope:
+            raise index.SourceFailure('recovery_scope_changed')
+        await _require_ungranted(db)
+    _authorize(window)
     return True

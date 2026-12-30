@@ -1,6 +1,7 @@
 """THERE catalog administration. Employee navigation requires separate Finance authority."""
 
 import asyncio
+import hashlib
 import logging
 import os
 import time
@@ -77,6 +78,12 @@ async def grants(db, subject, *, lock=False):
     return set((await db.execute(query)).tuples())
 
 
+def login_reference(provider, proof):
+    # The private directory can match the authenticated login without receiving
+    # the bearer, raw JTI, cookies or the original request. Never accept this as auth.
+    return hashlib.sha256(('there.office.login.v1\0' + provider + '\0' + proof).encode()).hexdigest()
+
+
 def remember_session(request, identity, deadline):
     # Short-lived request state only. Never persist the token or identity in the response.
     if type(deadline) is not int or not time.time() < deadline < 2**53:
@@ -108,7 +115,8 @@ async def systems_session(request, user, token):
         or type(identity.get('id')) is not str or not 0 < len(identity['id'].strip()) <= 256
     ):
         reject(403)
-    return remember_session(request, ('systems', identity['id'], user.id, user.role), identity.get('expires_at'))
+    identity_key = ('systems', identity['id'], user.id, user.role, login_reference('systems', token))
+    return remember_session(request, identity_key, identity.get('expires_at'))
 
 
 async def current_user(request, user):
@@ -145,7 +153,8 @@ async def current_user(request, user):
         live = await get_verified_user_by_token(token, redis)
         if live is None or live.id != user.id or live.role != user.role:
             reject(403)
-        return remember_session(request, ('native', claims['jti'], user.id, user.role), claims['exp'])
+        identity_key = ('native', user.id, user.id, user.role, login_reference('native', claims['jti']))
+        return remember_session(request, identity_key, claims['exp'])
 
 
 async def authorized(request, user, db, action=None, *, lock=False, system=SYSTEM):
@@ -171,8 +180,14 @@ async def employee_access(request, user, db, *, lock=False):
 
 
 async def read_binding(binding, request, user):
+    from integrations.finance.office_locator.web_binding import WebLogin
+
+    identity, deadline = request.state.office_session
+    login = WebLogin(*identity, deadline)
+    if (login.id, login.role) != (user.id, user.role):
+        reject(403)
     try:
-        return await binding(request, user)
+        return await binding(login)
     except HTTPException as error:
         reject(403 if error.status_code in (401, 403, 404) else 503)
     except Exception:
@@ -183,8 +198,12 @@ async def read_binding(binding, request, user):
 async def employee_context(request, user):
     binding = getattr(request.app.state, 'office_binding', None)
     source = getattr(request.app.state, 'office_source', None)
+    release_owner = getattr(request.app.state, 'office_attest', None)
+    attestation = getattr(source, 'attest', None)
     if not callable(binding):
         reject(404)
+    if getattr(source, 'linked_provider', binding) is not binding:
+        reject(403)
     async with get_async_db() as db:
         await employee_access(request, user, db)
     from integrations.finance.office_locator.web_binding import BoundNavigation, FinanceBindingProvider
@@ -202,6 +221,11 @@ async def employee_context(request, user):
             or binding is not getattr(request.app.state, 'office_binding', None)
         ):
             reject(403)
+        if (
+            getattr(request.app.state, 'office_attest', None) is not release_owner
+            or getattr(source, 'attest', None) is not attestation
+        ):
+            reject(503)
 
     require_providers()
 
@@ -490,9 +514,11 @@ async def synchronize(app, source):
 async def catalog_lifespan(app):
     root = os.environ.get('THERE_OFFICE_CATALOG_ROOT')
     task = None
+    managed = None
     app.state.office_source = None
     app.state.office_automatic = False
     if root:
+        from integrations.finance.office_locator.linked_session import LinkedSessions
         from integrations.knowledge_catalog.source import FinanceSource
 
         owner = getattr(app.state, 'office_attest', None)
@@ -504,6 +530,25 @@ async def catalog_lifespan(app):
             return evidence if owner is getattr(app.state, 'office_attest', None) else None
 
         app.state.office_source = FinanceSource(root, attest=attest if callable(owner) else None)
+        directory = getattr(app.state, 'office_directory', None)
+        if directory is not None:
+            source = app.state.office_source
+
+            def registered():
+                return (
+                    getattr(app.state, 'office_directory', None) is directory
+                    and getattr(app.state, 'office_binding', None) is managed
+                    and getattr(app.state, 'office_source', None) is source
+                    and getattr(app.state, 'office_attest', None) is owner
+                )
+
+            if type(directory) is not LinkedSessions or getattr(app.state, 'office_binding', None) is not None:
+                # An ambiguous employee locator must not disable the rest of Web.
+                log.warning('Office locator disabled due to conflicting directory registration')
+            elif callable(owner):
+                managed = directory.provider(registered)
+                app.state.office_binding = managed
+            source.linked_provider = managed
         if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
             app.state.office_automatic = True
             task = asyncio.create_task(synchronize(app, app.state.office_source))
@@ -516,6 +561,8 @@ async def catalog_lifespan(app):
         async with office_status.maintenance(app):
             yield
     finally:
+        if managed is not None and getattr(app.state, 'office_binding', None) is managed:
+            app.state.office_binding = None
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

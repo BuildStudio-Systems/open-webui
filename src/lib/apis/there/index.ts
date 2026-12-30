@@ -379,6 +379,7 @@ export type OfficeCatalog = {
 		failures?: number;
 		paused?: boolean;
 		history?: OfficeIndexGeneration[];
+		last_update?: { at: number; outcome: 'synced' | 'restored' | 'failed' };
 		source_delta?: { added: number; changed: number; removed: number };
 	};
 	permissions: { sync: boolean; rollback: boolean };
@@ -529,6 +530,19 @@ function validSourceDelta(index: OfficeCatalog['index'], sourceCount: number) {
 	return index.status === 'stale' && index.history?.[0]?.matches_source === false;
 }
 
+function validUpdateReceipt(index: OfficeCatalog['index']) {
+	const receipt = index.last_update;
+	if (receipt === undefined) return true;
+	if (
+		!receipt || Object.keys(receipt).length !== 2 || !validSecond(receipt.at) ||
+		receipt.at < (index.updated_at ?? 0)
+	) return false;
+	if (receipt.outcome === 'failed') return (index.failures ?? 0) > 0;
+	if (!index.generation || !index.updated_at || index.failures) return false;
+	if (receipt.outcome === 'restored') return index.generation >= 3 && index.paused === true;
+	return receipt.outcome === 'synced' && index.paused === false;
+}
+
 const validIndex = (index: OfficeCatalog['index'], sourceCount: number) =>
 	isCount(index?.generation) &&
 	indexStatuses.includes(index.status) &&
@@ -538,6 +552,7 @@ const validIndex = (index: OfficeCatalog['index'], sourceCount: number) =>
 	validAutomation(index) &&
 	validHistory(index) &&
 	validSourceDelta(index, sourceCount) &&
+	validUpdateReceipt(index) &&
 	(index.previous_generation === null ||
 		(index.generation >= 2 && index.previous_generation === index.generation - 1)) &&
 	[index.added, index.changed, index.removed, index.failures ?? 0].every(isCount);

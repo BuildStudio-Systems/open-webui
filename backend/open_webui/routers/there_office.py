@@ -5,7 +5,7 @@ import hashlib
 import logging
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -536,7 +536,7 @@ async def synchronize(app, source):
             await asyncio.sleep(30)
 
 
-def register_catalog(app, root):
+async def register_catalog(app, root, stack):
     from integrations.finance.office_locator.linked_session import LinkedSessions
     from integrations.knowledge_catalog.source import FinanceSource
 
@@ -553,10 +553,19 @@ def register_catalog(app, root):
     app.state.office_source = source
     directory = getattr(app.state, 'office_directory', None)
     managed = None
+    registration = getattr(app.state, 'office_registration', None)
+    external = directory
+    if registration is not None:
+        from integrations.finance.office_locator.withdrawals import managed_directory
+
+        directory = await stack.enter_async_context(managed_directory(app.state, registration, owner))
+        if directory is None:
+            log.warning('Office locator disabled because withdrawal feed was not established')
 
     def registered():
         return (
-            getattr(app.state, 'office_directory', None) is directory
+            getattr(app.state, 'office_directory', None) is external
+            and getattr(app.state, 'office_registration', None) is registration
             and getattr(app.state, 'office_binding', None) is managed
             and getattr(app.state, 'office_source', None) is source
             and getattr(app.state, 'office_attest', None) is owner
@@ -582,24 +591,25 @@ async def catalog_lifespan(app):
     managed = None
     app.state.office_source = None
     app.state.office_automatic = False
-    if root:
-        managed = register_catalog(app, root)
-        if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
-            app.state.office_automatic = True
-            task = asyncio.create_task(synchronize(app, app.state.office_source))
+    async with AsyncExitStack() as stack:
+        if root:
+            managed = await register_catalog(app, root, stack)
+            if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
+                app.state.office_automatic = True
+                task = asyncio.create_task(synchronize(app, app.state.office_source))
 
-            def stopped(_task):
-                app.state.office_automatic = False
+                def stopped(_task):
+                    app.state.office_automatic = False
 
-            task.add_done_callback(stopped)
-    try:
-        async with office_status.maintenance(app):
-            yield
-    finally:
-        if managed is not None and getattr(app.state, 'office_binding', None) is managed:
-            app.state.office_binding = None
-        if task:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        app.state.office_source = None
-        app.state.office_automatic = False
+                task.add_done_callback(stopped)
+        try:
+            async with office_status.maintenance(app):
+                yield
+        finally:
+            if managed is not None and getattr(app.state, 'office_binding', None) is managed:
+                app.state.office_binding = None
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            app.state.office_source = None
+            app.state.office_automatic = False

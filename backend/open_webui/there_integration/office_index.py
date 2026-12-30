@@ -219,6 +219,56 @@ def same_release(row, source):
     )
 
 
+def _update_outcome(current, version, generation, latest):
+    predecessor = generation < current.generation
+    if current.failures:
+        if predecessor or latest.state != 'failed':
+            return None
+        return 'failed' if latest.error_code in ('source_timeout', 'source_unavailable') else None
+    if not version or latest.state != 'succeeded' or latest.error_code is not None:
+        return None
+    if latest.action == 'office.catalog.rollback':
+        return 'restored' if current.generation >= 3 and predecessor and current.paused else None
+    return None if current.paused else 'synced'
+
+
+async def _last_update(db, system, current, version):
+    """Read bounded, scoped receipts. Never expose an actor, key, or diagnostic."""
+    audit = ThereOperation
+    # A check without changes targets this generation. A sync or rollback
+    # which created the generation targets its predecessor. Current wins even
+    # if both committed during the same second.
+    for generation in (current.generation, current.generation - 1):
+        if generation < 0:
+            break
+        # When the current generation was created by a rollback, an
+        # unchanged sync on its predecessor can have the same second.
+        # Only the rollback can explain a clean, newly paused generation.
+        restored = generation < current.generation and current.paused and not current.failures
+        actions = ('office.catalog.rollback',) if restored else ('office.catalog.sync', 'office.catalog.rollback')
+        row = (await db.execute(
+            sa.select(audit.updated_at, audit.created_at, audit.state, audit.error_code, audit.action)
+            .where(audit.resource_id == f'{system}:{generation}', audit.action.in_(actions))
+            .order_by(audit.updated_at.desc(), audit.created_at.desc())
+            .limit(2)
+        )).all()
+        if not row:
+            continue
+        latest = row[0]
+        when = latest.updated_at
+        if not (0 < latest.created_at <= when <= min(int(time.time()), 253402300799)):
+            return None
+        if version and when < version.updated_at:
+            return None
+        if len(row) == 2 and row[1].updated_at == when and row[1][2:] != latest[2:]:
+            return None  # conflicting same-second results, no trusted ordering
+        outcome = _update_outcome(current, version, generation, latest)
+        if not outcome:
+            return None
+        return {'at': when, 'outcome': outcome}
+    return None
+
+
 async def describe(db, source, *, offline=False):
     current = await state(db, source.system, lock=True)
     versions = await recent(db, source.system, current.generation)
@@ -248,6 +298,9 @@ async def describe(db, source, *, offline=False):
     # Compare the checked source to the active edition, independently of
     # the historical change that last produced this generation.
     pending = {}
+    receipt = await _last_update(db, source.system, current, version)
+    if receipt:
+        pending['last_update'] = receipt
     if not offline and status in ('ready', 'stale', 'empty'):
         manifest = _source_manifest(source.system, source)
         pending['source_delta'] = difference(version.manifest if version else {}, manifest)

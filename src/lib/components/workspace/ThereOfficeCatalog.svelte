@@ -81,6 +81,11 @@
 		pending_review: 'Pending review',
 		unverified: 'Source unverified'
 	};
+	const updateLabels = {
+		synced: 'Index synced',
+		restored: 'Index restored',
+		failed: 'Index update failed'
+	};
 	const automationLabels = {
 		off: 'Automatic sync off',
 		paused: 'Automatic sync paused',
@@ -339,6 +344,16 @@
 </script>
 
 {#snippet syncChanges(item: OfficeCatalog['index'], system: string)}
+	{#if item.last_update}
+		{@const receipt = item.last_update}
+		<p class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs" data-office-update={system}>
+			<span class={secondary}>{$i18n.t('Last index operation')}</span>
+			<span class="font-medium">{$i18n.t(updateLabels[receipt.outcome])}</span>
+			<time class={secondary} datetime={new Date(receipt.at * 1000).toISOString()}>
+				{date.format(receipt.at * 1000)}
+			</time>
+		</p>
+	{/if}
 	{#if item.source_delta && item.status !== 'ready'}
 		{@const changes = item.source_delta}
 		<div class="space-y-1 break-words" data-office-source-delta={system}>

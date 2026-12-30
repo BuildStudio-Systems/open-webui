@@ -24,7 +24,7 @@ const source = {
 	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
 	navigation_candidates: 90,
 	held: 1140,
-	reviewed_held_relations: 166,
+	reviewed_held_relations: 170,
 	executable: 0
 };
 
@@ -1081,6 +1081,30 @@ describe('THERE business catalog', () => {
 
 	it('rejects duplicate historical systems', async () => {
 		setup({ ...overview, reviewed_systems: [historical, historical] });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		['synced', false, 0],
+		['restored', true, 0],
+		['failed', false, 2]
+	] as const)('accepts a scoped %s receipt', async (outcome, paused, failures) => {
+		const last_update = { at: 1800000001, outcome };
+		const index = { ...overview.index, paused, failures, last_update };
+		setup({ ...overview, index });
+		expect((await getOfficeCatalog('test-session')).index.last_update).toEqual(last_update);
+	});
+
+	it.each([
+		null,
+		{ at: 1800000001, outcome: 'synced', actor: 'private' },
+		{ at: 1800000001, outcome: 'failed' },
+		{ at: 1800000001, outcome: 'restored' },
+		{ at: 1799999999, outcome: 'synced' },
+		{ at: '1800000001', outcome: 'synced' },
+		{ at: 1800000001, outcome: 'pending' }
+	])('rejects a malformed or contradictory last update %j', async (last_update) => {
+		setup({ ...overview, index: { ...overview.index, paused: false, last_update } });
 		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
 	});
 

@@ -909,6 +909,38 @@ describe('THERE business catalog', () => {
 	};
 	const reviewed = { ...source, reviewed_held_relations: 279, review_coverage: detail };
 
+	const groups = {
+		review_workflow: 1, possible_initialization: 3, provider_review: 6,
+		individual_scope: 3, separate_identity: 3, aggregation: 2
+	};
+
+	it('accepts the excluded-page review strictly as aggregate source counts', async () => {
+		setup({ ...overview, source_catalog: { ...reviewed, navigation_review: groups } });
+		expect((await getOfficeCatalog('test-session')).source_catalog.navigation_review).toEqual(groups);
+	});
+
+	it.each([
+		null, 0, '18', [], {}, { ...groups, aggregation: 3 }, { ...groups, review_workflow: true },
+		{ ...groups, provider_review: '6' }, { ...groups, review_workflow: 2, aggregation: 1 },
+		{ ...groups, individual_scope: undefined }, { ...groups, pages: ['private'] }
+	])('rejects malformed or changed navigation groups %#', async (navigation_review) => {
+		setup({ ...overview, source_catalog: { ...reviewed, navigation_review } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		{ review_coverage: undefined }, { review_coverage: { ...detail, linked_roots: 75 } },
+		{ reviewed_navigation: undefined }
+	])('refuses groups detached from their reviewed partition %#', async (change) => {
+		setup({ ...overview, source_catalog: { ...reviewed, navigation_review: groups, ...change } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('never assigns the released navigation backlog to a candidate', async () => {
+		setup({ ...overview, candidate_catalogs: [{ ...overview.candidate_catalogs[0], navigation_review: groups }] });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	it.each([0, 28, 65])('accepts %i reviewed guides linked to policy pages', async (reviewed_guides) => {
 		setup({ ...overview, source_catalog: { ...reviewed, reviewed_guides } });
 		expect((await getOfficeCatalog('test-session')).source_catalog.reviewed_guides).toBe(reviewed_guides);

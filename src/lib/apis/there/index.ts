@@ -276,6 +276,14 @@ export type OfficeCatalogInventory = {
 	reviewed_navigation?: number;
 	reviewed_guides?: number;
 	page_only_guides?: number;
+	navigation_review?: {
+		review_workflow: number;
+		possible_initialization: number;
+		provider_review: number;
+		individual_scope: number;
+		separate_identity: number;
+		aggregation: number;
+	};
 	held: number;
 	reviewed_held_relations: number;
 	review_coverage?: {
@@ -893,6 +901,28 @@ const validCoverage = (row: OfficeCatalogInventory) => {
 	);
 };
 
+// This partition applies only to the pinned 576 policy. Do not accept
+// additional fields, raw page names or unreviewed changes in group counts.
+const validNavigationReview = (row: OfficeCatalogInventory) => {
+	const groups = row.navigation_review;
+	if (groups === undefined) return true;
+	if (!groups || typeof groups !== 'object' || Array.isArray(groups)) return false;
+	const coverage = row.review_coverage;
+	if (!coverage || row.reviewed_navigation === undefined) return false;
+	return (
+		Object.keys(groups).length === 6 &&
+		groups.review_workflow === 1 &&
+		groups.possible_initialization === 3 &&
+		groups.provider_review === 6 &&
+		groups.individual_scope === 3 &&
+		groups.separate_identity === 3 &&
+		groups.aggregation === 2 &&
+		Object.values(groups).reduce((total, count) => total + count, 0) ===
+			row.navigation_candidates - row.reviewed_navigation &&
+		coverage.linked_roots - coverage.linked_in_policy === 9
+	);
+};
+
 // The reviewed 576 release is immutable. Only its source-review count can grow.
 const validFinanceSource = (row: OfficeCatalogInventory) =>
 	validInventory(row) &&
@@ -905,6 +935,7 @@ const validFinanceSource = (row: OfficeCatalogInventory) =>
 	row.executable === 0 &&
 	row.reviewed_held_relations <= 545 &&
 	validCoverage(row) &&
+	validNavigationReview(row) &&
 	validReviewedEffects(row) &&
 	Object.keys(row.by_channel).length === 4 &&
 	row.by_channel.web === 119 &&
@@ -935,6 +966,7 @@ const validCandidates = ({
 		row.review_coverage === undefined &&
 		row.reviewed_guides === undefined &&
 		row.page_only_guides === undefined &&
+		row.navigation_review === undefined &&
 		Object.keys(row.by_channel).length === 4 &&
 		web === 12 &&
 		api === 22 &&

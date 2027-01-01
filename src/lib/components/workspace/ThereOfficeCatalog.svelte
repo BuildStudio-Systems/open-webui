@@ -116,10 +116,20 @@
 		system: OfficePortfolioSystem;
 		outcome: PortfolioOutcome;
 		label: string;
+		generation: number;
+		allowNext?: boolean;
 	};
 	let portfolioNotice: PortfolioNotice | undefined;
 	let portfolioConfirm: OfficeReviewedSystem | undefined;
 	let expanded: Partial<Record<OfficePortfolioSystem, boolean>> = {};
+	const reviewTopics = {
+		review_workflow: 'Review workflow',
+		possible_initialization: 'Possible data initialization',
+		provider_review: 'External services',
+		individual_scope: 'Personal data scope',
+		separate_identity: 'Separate identity checks',
+		aggregation: 'Cross-company aggregation'
+	} as const;
 	const channels = { web: 'Web', api: 'API', protocol: 'Protocols', action: 'Actions' };
 	const button =
 		'inline-flex items-center justify-center gap-2 rounded-xl border border-gray-200 px-3 py-2 text-sm hover:bg-gray-50 disabled:opacity-40 dark:border-gray-700 dark:hover:bg-gray-800';
@@ -231,6 +241,27 @@
 		}
 	}
 
+	function recheckPortfolioNotice(next: OfficeCatalog) {
+		const notice = portfolioNotice;
+		if (!notice) return;
+		const row = next.access?.portfolio
+			? next.reviewed_systems?.find((item) => item.system === notice.system)
+			: undefined;
+		const generation = row?.index?.generation;
+		// The write grant can expire independently of permission to read the result.
+		if (
+			!row?.permissions || generation == null ||
+			(generation !== notice.generation && !(notice.allowNext && generation === notice.generation + 1))
+		) {
+			portfolioNotice = undefined;
+			catalogOutcome = false;
+		} else if (notice.allowNext) {
+			// A duplicate or uncertain result does not identify a new generation.
+			// Pin it to the first authorized readback without inferring success.
+			portfolioNotice = { ...notice, generation, allowNext: false };
+		}
+	}
+
 	async function refresh(action?: 'sync' | 'rollback', target?: OfficeReviewedSystem, polling = false) {
 		if (busy || document.hidden) return;
 		const system = target?.system;
@@ -260,22 +291,27 @@
 		try {
 			if (action && prior?.index) {
 				catalogOutcome = true;
+				const generation = prior.index.generation;
 				try {
-					const result = await submit(action, prior.index.generation, signal, system);
+					const { status } = await submit(action, generation, signal, system);
 					if (!isCurrent(signal)) return;
-					receipt = result.status;
 					if (system) {
 						portfolioNotice = {
 							system,
-							outcome: receipt,
-							label: portfolioMessages[receipt === 'applied' ? action : receipt]
+							outcome: status,
+							label: portfolioMessages[status === 'applied' ? action : status],
+							generation: status === 'applied' ? generation + 1 : generation,
+							allowNext: status === 'duplicate'
 						};
-					} else if (receipt === 'duplicate') {
-						message = 'This request was already processed. No further update was made.';
-					} else if (receipt === 'unchanged') {
-						message = 'The request completed without creating a new index generation.';
 					} else {
-						message = action === 'sync' ? 'Index synced' : 'Index restored';
+						receipt = status;
+						if (status === 'duplicate') {
+							message = 'This request was already processed. No further update was made.';
+						} else if (status === 'unchanged') {
+							message = 'The request completed without creating a new index generation.';
+						} else {
+							message = action === 'sync' ? 'Index synced' : 'Index restored';
+						}
 					}
 				} catch (error) {
 					if (!isCurrent(signal)) return;
@@ -291,7 +327,10 @@
 							outcome = 'failed';
 						else if (error instanceof ThereRequestError && error.status === 409)
 							outcome = 'conflict';
-						portfolioNotice = { system, outcome, label: portfolioMessages[outcome] };
+						portfolioNotice = {
+							system, outcome, generation, label: portfolioMessages[outcome],
+							allowNext: outcome === 'unconfirmed' || outcome === 'conflict'
+						};
 					} else if (error instanceof ThereRequestError && error.catalogUpdateFailed) {
 						message = 'Catalog update failed. Retry with a new request.';
 					} else if (error instanceof ThereRequestError && error.status === 409) {
@@ -310,15 +349,8 @@
 				delete next.operations;
 				clearOperations();
 				if (polling) keepConfirmation(next);
-				const notice = portfolioNotice;
-				if (
-					notice &&
-					(!next.access?.portfolio ||
-						!next.reviewed_systems?.some((row) => row.system === notice.system && row.index))
-				) {
-					portfolioNotice = undefined;
-				}
-				if (polling && !next.permissions.sync && !next.permissions.rollback) {
+				recheckPortfolioNotice(next);
+				if (polling && !portfolioNotice && !next.permissions.sync && !next.permissions.rollback) {
 					message = '';
 					receipt = undefined;
 					catalogOutcome = false;
@@ -345,9 +377,10 @@
 				window.clearTimeout(verificationTimer);
 				deployment = 'unverified';
 				secondsLeft = 0;
+				// No historical result is rendered without a fresh authorized snapshot.
+				// Keep only the scoped notice for the next read-only poll.
 				snapshot = null;
 				clearConfirmation();
-				portfolioNotice = undefined;
 				failed = true;
 			}
 		} finally {
@@ -701,6 +734,32 @@
 							</p>
 						{/if}
 					{/if}
+					{#if source.navigation_review && source.reviewed_navigation !== undefined}
+						{@const groups = source.navigation_review}
+						<div class="mt-3 space-y-2" data-office-pending>
+							<h4 class="flex justify-between gap-3 text-sm font-medium">
+								<span>{$i18n.t('Pages outside local policy')}</span>
+								<span class="tabular-nums" data-pending-total>
+									{number.format(source.navigation_candidates - source.reviewed_navigation)}
+								</span>
+							</h4>
+							<p class={secondary}>{$i18n.t('Each page is counted once by its main review topic. These pages remain unavailable for lookup.')}</p>
+							<dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-sm sm:grid-cols-2">
+								{#each Object.entries(reviewTopics) as [topic, label]}
+									<div class="flex min-w-0 justify-between gap-2" data-review-topic={topic}>
+										<dt class={secondary}>{$i18n.t(label)}</dt>
+										<dd class="tabular-nums">{number.format(groups[topic as keyof typeof reviewTopics])}</dd>
+									</div>
+								{/each}
+							</dl>
+							<p class="flex justify-between gap-2 border-t border-gray-100 pt-1 dark:border-gray-800 {secondary}">
+								<span>{$i18n.t('Pages with source links in this group')}</span>
+								<span class="tabular-nums" data-pending-linked>
+									{number.format(coverage.linked_roots - coverage.linked_in_policy)}
+								</span>
+							</p>
+						</div>
+					{/if}
 					<h4 class="mt-3 text-sm font-medium">{$i18n.t('Records still missing a link')}</h4>
 					<dl class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
 						{#each Object.entries(channels) as [key, label]}
@@ -721,7 +780,7 @@
 				{@const effects = source.reviewed_effects}
 				<details class="min-w-0 border-t border-gray-100 pt-3 dark:border-gray-800" data-office-effects>
 					<summary class="cursor-pointer text-sm font-medium">
-						{$i18n.t('Possible effects of opening a page')}
+						{$i18n.t('Possible effects of page actions and exports')}
 						<span class="ms-1 tabular-nums">({number.format(effects.distinct)})</span>
 					</summary>
 					<dl class="mt-3 grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">

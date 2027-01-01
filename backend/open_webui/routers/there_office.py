@@ -244,6 +244,16 @@ def employee_providers(request):
     return binding, require_providers
 
 
+async def session_after_proof(request, user):
+    # Release attestation can block independently of Web logout or role changes.
+    # Recheck the same login under the existing delivery deadline and locks.
+    try:
+        async with asyncio.timeout(PROOF_READ_SECONDS):
+            await current_user(request, user)
+    except TimeoutError:
+        reject(503)
+
+
 async def employee_context(request, user):
     binding, require_providers = employee_providers(request)
     async with get_async_db() as db:
@@ -279,6 +289,8 @@ async def employee_context(request, user):
         # The release owner may withdraw the version during either identity
         # wait. Keep this lookup inside the selected generation and grant locks.
         deadline = await confirm_deployment(deployment)
+        require_providers()
+        await session_after_proof(request, user)
         require_providers()
         if not await native.finish():
             reject(403)
@@ -489,11 +501,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             # could have been called, also fence logout during that proof.
             if recheck_deployment and projection.get('source_deployment_status') == 'source_version_confirmed':
                 await confirm_deployment(recheck_deployment)
-                try:
-                    async with asyncio.timeout(PROOF_READ_SECONDS):
-                        await current_user(request, user)
-                except TimeoutError:
-                    reject(503)
+                await session_after_proof(request, user)
             if db.get_bind().dialect.name == 'sqlite':
                 rights, automatic, reviewed = await sqlite_delivery(user, rights, automatic, details, reviewed)
             if getattr(request.app.state, 'office_automatic', False) is not True:

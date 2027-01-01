@@ -31,7 +31,7 @@ ${code}
 onDenied = deps.onDenied;
 submit = deps.submit;
 return { refresh, confirm: () => confirming = true, select: () => portfolioConfirm = snapshot.reviewed_systems[0],
-	get state() { return { snapshot, busy, failed, message, receipt, confirming, portfolioConfirm, catalogOutcome, operations }; } };
+	get state() { return { snapshot, busy, failed, message, receipt, confirming, portfolioConfirm, portfolioNotice, catalogOutcome, operations }; } };
 `
 );
 
@@ -117,6 +117,27 @@ describe('Office catalog refresh lifecycle', () => {
 
 	it('compiles the real Svelte component', () => {
 		expect(compile(source, { filename, generate: 'client' }).js.code).toContain('refresh');
+	});
+
+	it.each(['en-US', 'ja-JP', 'zh-CN'])('explains the six review groups in %s', (language) => {
+		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
+		for (const key of [
+			'Pages outside local policy',
+			'Each page is counted once by its main review topic. These pages remain unavailable for lookup.',
+			'Review workflow',
+			'Possible data initialization',
+			'External services',
+			'Personal data scope',
+			'Separate identity checks',
+			'Cross-company aggregation',
+			'Pages with source links in this group'
+		]) {
+			expect(source).toContain(`'${key}'`);
+			expect(translations[key]).toBeTruthy();
+			if (language !== 'en-US') expect(translations[key]).not.toBe(key);
+		}
+		expect(source).toContain('coverage.linked_roots - coverage.linked_in_policy');
+		expect(source).toContain('source.navigation_candidates - source.reviewed_navigation');
 	});
 
 	it.each(['en-US', 'ja-JP', 'zh-CN'])('distinguishes guide coverage from permission in %s', (language) => {
@@ -218,6 +239,93 @@ describe('Office catalog refresh lifecycle', () => {
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(page.state.snapshot?.index.generation).toBe(3);
 		expect(page.state.message).toBe('The index changed. Review the latest version before retrying.');
+		expect(page.submit).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['applied', 3, 'Previous historical index restored.'],
+		['conflict', 3, 'Historical index changed. Check the latest generation before retrying.'],
+		['failed', 2, 'Historical index update failed. Retry with a new request.'],
+		['denied', 2, 'Historical index access changed. Review your permissions.'],
+		['unconfirmed', 3, 'Historical index update unconfirmed. Check the index before retrying.']
+	] as const)('restores only the Share rollback notice after a missed readback (%s)', async (outcome, generation, label) => {
+		const page = mount();
+		const current = reviewed(2);
+		const next = reviewed(generation);
+		next.permissions = { sync: false, rollback: false };
+		next.access = { ...next.access!, ...next.permissions };
+		next.reviewed_systems![0].permissions = { sync: false, rollback: false };
+		page.getOfficeCatalog.mockResolvedValueOnce(current)
+			.mockRejectedValueOnce(new ThereRequestError(503, 'unavailable')).mockResolvedValue(next);
+		if (outcome === 'applied') page.submit.mockResolvedValue({ status: 'applied' });
+		else if (outcome === 'conflict') page.submit.mockRejectedValue(new ThereRequestError(409, 'conflict'));
+		else if (outcome === 'denied') page.submit.mockRejectedValue(new ThereRequestError(403, 'denied'));
+		else if (outcome === 'failed') page.submit.mockRejectedValue(new ThereRequestError(422, 'catalog_update_failed'));
+		else page.submit.mockRejectedValue(new Error('timeout'));
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		page.select();
+		await page.refresh('rollback', current.reviewed_systems![0]);
+		expect(page.state.failed).toBe(true);
+		expect(page.state.snapshot).toBeNull();
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.state.message).toBe('');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.snapshot).toBe(next);
+		expect(page.state.portfolioNotice).toMatchObject({ system: 'share', outcome, generation, label });
+		expect(page.state.catalogOutcome).toBe(true);
+		expect(page.state.portfolioConfirm).toBeUndefined();
+		await page.refresh();
+		expect(page.state.portfolioNotice).toBeUndefined();
+		expect(page.submit).toHaveBeenCalledTimes(1);
+		expect(page.submit).toHaveBeenCalledWith('rollback', 2, expect.any(AbortSignal), 'share');
+	});
+
+	it.each(['read revoked', 'different system', 'missing index', 'later generation', 'hidden'])(
+		'discards a historical notice permanently after %s',
+		async (condition) => {
+			const page = mount();
+			const current = reviewed(2);
+			const next = reviewed(condition === 'later generation' ? 4 : 3);
+			if (condition === 'read revoked') next.access!.portfolio = false;
+			if (condition === 'different system') next.reviewed_systems![0].system = 'order';
+			if (condition === 'missing index') delete next.reviewed_systems![0].index;
+			page.getOfficeCatalog.mockResolvedValueOnce(current)
+				.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce(next)
+				.mockResolvedValue(reviewed(3));
+			page.submit.mockResolvedValue({ status: 'applied' });
+			page.start();
+			await vi.advanceTimersByTimeAsync(0);
+			await page.refresh('sync', current.reviewed_systems![0]);
+			if (condition === 'hidden') {
+				page.document.hidden = true;
+				page.document.dispatchEvent(new Event('visibilitychange'));
+				expect(page.state.portfolioNotice).toBeUndefined();
+				page.document.hidden = false;
+				page.document.dispatchEvent(new Event('visibilitychange'));
+			}
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(page.state.snapshot?.reviewed_systems?.[0].system).toBe('share');
+			expect(page.state.portfolioNotice).toBeUndefined();
+			expect(page.state.catalogOutcome).toBe(false);
+			expect(page.state.message).toBe('');
+			expect(page.state.receipt).toBeUndefined();
+			expect(page.submit).toHaveBeenCalledTimes(1);
+		}
+	);
+
+	it.each(['duplicate', 'unchanged'])('expires a %s notice when the observed index advances', async (status) => {
+		const page = mount();
+		const current = reviewed(2);
+		page.getOfficeCatalog.mockResolvedValueOnce(current).mockResolvedValueOnce(reviewed(2))
+			.mockResolvedValue(reviewed(3));
+		page.submit.mockResolvedValue({ status });
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await page.refresh('sync', current.reviewed_systems![0]);
+		expect(page.state.portfolioNotice).toMatchObject({ system: 'share', generation: 2, outcome: status });
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.portfolioNotice).toBeUndefined();
 		expect(page.submit).toHaveBeenCalledTimes(1);
 	});
 

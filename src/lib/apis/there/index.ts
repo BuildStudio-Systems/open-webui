@@ -389,6 +389,14 @@ export type OfficeCatalog = {
 		cases: 36;
 		samples: 216;
 	};
+	// Keep this new metric self-contained. Older clients reject unknown
+	// keys in search_languages but ignore extra top-level metrics.
+	followup_validation?: OfficeSearchMetrics & {
+		scope: 'isolated_followup';
+		cases: 36;
+		samples: 216;
+		languages: LanguageResults;
+	};
 	holdout_validation?: OfficeSearchMetrics & {
 		scope: 'isolated_holdout';
 		cases: 36;
@@ -472,6 +480,35 @@ const validValidation = (result: OfficeCatalog['validation'], version: string) =
 		result.top3 <= result.cases &&
 		Object.keys(result).length === 9);
 
+const validLanguageResults = (
+	overall: { cases: number; top1: number; top3: number } | undefined,
+	group?: LanguageResults
+) => {
+	if (!overall || !group || typeof group !== 'object' || Object.keys(group).length !== 3)
+		return false;
+	const rows = [group.zh, group.en, group.ja];
+	return (
+		rows.every(
+			(r) =>
+				r && typeof r === 'object' && Object.keys(r).length === 5 &&
+				r.cases === overall.cases / 3 && r.samples === r.cases * 6 &&
+				isCount(r.top1) && isCount(r.top3) && r.top1 <= r.top3 && r.top3 <= r.cases &&
+				Number.isFinite(r.p95_ms) && r.p95_ms > 0 && r.p95_ms < 60000
+		) &&
+		rows.reduce((n, r) => n + r.top1, 0) === overall.top1 &&
+		rows.reduce((n, r) => n + r.top3, 0) === overall.top3
+	);
+};
+
+const validFollowup = (result: OfficeCatalog['followup_validation'], version: string) =>
+	result === undefined ||
+	(result?.scope === 'isolated_followup' &&
+		validSearchMetrics(result, version) &&
+		result.cases === 36 &&
+		result.samples === 216 &&
+		Object.keys(result).length === 10 &&
+		validLanguageResults(result, result.languages));
+
 const validSearchLanguages = (catalog: OfficeCatalog) => {
 	const groups = catalog.search_languages;
 	if (groups === undefined) return true;
@@ -479,22 +516,7 @@ const validSearchLanguages = (catalog: OfficeCatalog) => {
 		return false;
 	return Object.keys(groups).every((name) => {
 		if (name !== 'validation' && name !== 'role_validation' && name !== 'workflow_validation' && name !== 'holdout_validation') return false;
-		const overall = catalog[name];
-		const group = groups[name];
-		if (!overall || !group || typeof group !== 'object' || Object.keys(group).length !== 3)
-			return false;
-		const rows = [group.zh, group.en, group.ja];
-		return (
-			rows.every(
-				(r) =>
-					r && typeof r === 'object' && Object.keys(r).length === 5 &&
-					r.cases === overall.cases / 3 && r.samples === r.cases * 6 &&
-					isCount(r.top1) && isCount(r.top3) && r.top1 <= r.top3 && r.top3 <= r.cases &&
-					Number.isFinite(r.p95_ms) && r.p95_ms > 0 && r.p95_ms < 60000
-			) &&
-			rows.reduce((n, r) => n + r.top1, 0) === overall.top1 &&
-			rows.reduce((n, r) => n + r.top3, 0) === overall.top3
-		);
+		return validLanguageResults(catalog[name], groups[name]);
 	});
 };
 
@@ -939,6 +961,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validScopedValidation(result.role_validation, result.source_catalog.version, 'isolated_roles') ||
 		!validScopedValidation(result.workflow_validation, result.source_catalog.version, 'isolated_workflows') ||
 		!validScopedValidation(result.holdout_validation, result.source_catalog.version, 'isolated_holdout') ||
+		!validFollowup(result.followup_validation, result.source_catalog.version) ||
 		!validSearchLanguages(result) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||

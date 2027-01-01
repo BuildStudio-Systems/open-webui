@@ -1037,6 +1037,32 @@ describe('THERE business catalog', () => {
 	};
 
 	const holdoutCheck = { ...roleCheck, scope: 'isolated_holdout' };
+	const followup = { ...roleCheck, scope: 'isolated_followup', languages: byLanguage };
+	it('keeps feedback regression distinct from the current blind test', async () => {
+		const report = {
+			...overview, followup_validation: followup,
+			holdout_validation: holdoutCheck, search_languages: { holdout_validation: byLanguage }
+		};
+		setup(report);
+		expect(await getOfficeCatalog('test-session')).toEqual(report);
+	});
+
+	it.each([
+		{ scope: 'isolated_holdout' }, { scope: 'isolated_workflows' }, { cases: 35 },
+		{ version: '586' }, { samples: 217 }, { top1: 1 }, { top3: 36 }, { languages: undefined },
+		{ languages: { ...byLanguage, ja: { ...byLanguage.ja, cases: 11 } } },
+		{ languages: { ...byLanguage, zh: { ...byLanguage.zh, query: 'fixture' } } },
+		{ languages: { ...byLanguage, en: null } }, { extra: true }
+	])('rejects invalid regression data and language totals', async (patch) => {
+		setup({ ...overview, followup_validation: { ...followup, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('does not mix new language results into the old wire format', async () => {
+		setup({ ...overview, followup_validation: followup, search_languages: { followup_validation: byLanguage } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	it('accepts independent questions as a distinct scoped set', async () => {
 		const report = { ...overview, holdout_validation: holdoutCheck, search_languages: { holdout_validation: byLanguage } };
 		setup(report);

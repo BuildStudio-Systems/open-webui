@@ -3508,6 +3508,7 @@
   "Search by role": "Search by role",
   "Finance {{version}} · Six tasks tested with separate accountant and platform administrator permissions. Local test only.": "Finance {{version}} · Six tasks tested with separate accountant and platform administrator permissions. Local test only.",
   "Workflow regression": "Workflow regression",
+  "Follow-up regression": "Follow-up regression",
   "Independent workflow test": "Independent workflow test",
   "Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.": "Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.",
   "Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.": "Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.",

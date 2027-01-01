@@ -189,7 +189,7 @@ def publication_query():
     )
 
 
-async def verify_publications(db, versions, *, lock=False):
+async def verify_publications(db, versions, *, lock=False, operation_id=None):
     if not versions:
         return
     system = versions[0].system
@@ -197,6 +197,8 @@ async def verify_publications(db, versions, *, lock=False):
         publications.c.system == system,
         publications.c.generation.in_([row.generation for row in versions]),
     )
+    if operation_id is not None:
+        query = query.where(publications.c.operation_id == operation_id)
     if lock:
         query = query.with_for_update(read=True)
     rows = (await db.execute(query)).all()
@@ -218,7 +220,7 @@ async def _publish(db, system, generation, audit):
     ))
 
 
-async def snapshot(db, system, generation, *, lock=False):
+async def snapshot(db, system, generation, *, lock=False, operation_id=None):
     if not generation:
         return None
     query = sa.select(editions).where(editions.c.system == system, editions.c.generation == generation)
@@ -228,7 +230,7 @@ async def snapshot(db, system, generation, *, lock=False):
     if row is None:
         raise SourceFailure('missing_snapshot')
     validate(row)
-    await verify_publications(db, [row], lock=lock)
+    await verify_publications(db, [row], lock=lock, operation_id=operation_id)
     return row
 
 
@@ -648,7 +650,7 @@ def _check_receipt_time(receipt):
         raise SourceFailure('unconfirmed_operation')
 
 
-async def _claim(db, condition, actor, request_id, operation, scope, automatic, check):
+async def _claim(db, condition, actor, request_id, operation, system, expected, automatic, check):
     if automatic and db.get_bind().dialect.name == 'postgresql':
         # A competing manual writer must not stall the remaining systems in this pass.
         query = sa.select(head.c.system).where(condition).with_for_update(skip_locked=True)
@@ -662,8 +664,18 @@ async def _claim(db, condition, actor, request_id, operation, scope, automatic, 
         )
     ).scalar_one_or_none()
     if prior:
+        matches = prior.action == operation and prior.resource_id == f'{system}:{expected}'
+        # Every successful rollback publishes the next generation. Check the
+        # exact operation binding before the final authority check. An unchanged
+        # sync can legitimately lack a publication.
+        if matches and operation == 'office.catalog.rollback' and prior.state == 'succeeded':
+            try:
+                await snapshot(db, system, expected + 1, operation_id=prior.id)
+            except SourceFailure:
+                await check()
+                raise
         await check()
-        if prior.action != operation or prior.resource_id != scope:
+        if not matches:
             raise Conflict()
         _check_receipt_time(prior)
         if prior.state == 'failed' and prior.error_code in {'source_unavailable', 'source_timeout'}:
@@ -700,13 +712,12 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
     if action == 'rollback' and expected < 2:
         raise Conflict()
     operation = 'office.catalog.' + action
-    scope = f'{system}:{expected}'
     now = int(time.time())
     condition = (head.c.system == system) & (head.c.generation == expected)
     if automatic:
         condition &= (head.c.next_check <= now) & head.c.paused.is_(False)
     try:
-        if not await _claim(db, condition, actor, request_id, operation, scope, automatic, check):
+        if not await _claim(db, condition, actor, request_id, operation, system, expected, automatic, check):
             return 'duplicate'
         current = await state(db, system)
         history = await _scheduled_history(db, system, current) if automatic else None
@@ -714,7 +725,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
             id=str(uuid4()),
             user_id=actor,
             request_id=request_id,
-            resource_id=scope,
+            resource_id=f'{system}:{expected}',
             action=operation,
             state='pending',
             created_at=now,

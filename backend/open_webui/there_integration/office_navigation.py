@@ -66,11 +66,11 @@ class DatabaseAudit:
         return {'audit_ref': reference, 'event_sha256': digest, 'stored_at': stored, 'durable': True}
 
 
-async def locate(source, native, query, connect, check, finalize):
+async def locate(source, native, query, connect, check, finalize, *, read_proof):
     """A request reference is resolved by the trusted host, never by model arguments."""
     edition = await asyncio.to_thread(source.load)
     deployment = source.deployment_check(edition)
-    await asyncio.to_thread(deployment)
+    await read_proof(deployment)
     async with connect() as db:
         generation = await active(db, edition)
     recorder = DatabaseAudit(connect, generation)
@@ -102,7 +102,7 @@ async def locate(source, native, query, connect, check, finalize):
             return {'status': 'denied', 'hits': []}
         # Recheck the one existing receipt after the deployment and identity
         # waits, while the exact grant, edition and selected rows remain locked.
-        await asyncio.to_thread(deployment)
+        await read_proof(deployment)
         web_deadline = await finalize(deployment, recheck if keys else None)
     if not native.valid():
         return {'status': 'denied', 'hits': []}

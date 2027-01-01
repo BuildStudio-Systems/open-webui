@@ -273,7 +273,7 @@ async def employee_context(request, user):
         require_providers()
         # The release owner may withdraw the version during either identity
         # wait. Keep this lookup inside the selected generation and grant locks.
-        deadline = await asyncio.to_thread(deployment)
+        deadline = await confirm_deployment(deployment)
         require_providers()
         if not await native.finish():
             reject(403)
@@ -292,11 +292,11 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
             source = request.app.state.office_source
             edition = await asyncio.to_thread(source.load)
             deployment = source.deployment_check(edition)
-            await asyncio.to_thread(deployment)
+            await confirm_deployment(deployment)
             async with get_async_db() as db:
                 await office_navigation.active(db, edition, lock=True)
                 await revalidate(db)
-                await asyncio.to_thread(deployment)
+                await confirm_deployment(deployment)
                 final = await finalize(deployment)
             check_deadline(request)
             if session_time(request) >= min(final, native.deadline):
@@ -321,6 +321,7 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
                 get_async_db,
                 revalidate,
                 finalize,
+                read_proof=confirm_deployment,
             )
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
@@ -384,8 +385,8 @@ async def automation_grants(request, db):
 
 
 async def confirm_deployment(recheck):
-    # This metadata-only callback runs while the delivery transaction holds
-    # locks. Never queue it behind a stalled owner or reuse a late result.
+    # Isolate all synchronous release reads, including the first one. Some
+    # hold delivery locks. Never queue behind a stall or reuse a late result.
     if not _PROOF_SLOTS.acquire(blocking=False):
         reject(503)
     try:
@@ -396,7 +397,7 @@ async def confirm_deployment(recheck):
     future.add_done_callback(lambda _: _PROOF_SLOTS.release())
     try:
         async with asyncio.timeout(PROOF_READ_SECONDS):
-            await asyncio.wrap_future(future)
+            return await asyncio.wrap_future(future)
     except TimeoutError:
         reject(503)
 
@@ -412,7 +413,9 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             recheck_deployment = finalize = None
             try:
                 edition = await asyncio.to_thread(source.load)
-                projection, recheck_deployment, finalize = await asyncio.to_thread(source.prepare_inventory, edition)
+                projection, recheck_deployment, finalize = await confirm_deployment(
+                    lambda: source.prepare_inventory(edition)
+                )
             except (OSError, ValueError):
                 edition, projection = source.last_inventory()
                 offline = True

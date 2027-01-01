@@ -91,11 +91,23 @@
 		const tokenChanged = (event: StorageEvent) => {
 			if (!event.key || event.key === 'token') deny();
 		};
+		// Session replacement in this tab does not fire a storage event.
+		const checkSession = () => {
+			if (session !== localStorage.token) deny();
+		};
+		const sessionCheck = window.setInterval(checkSession, 1000);
+		window.addEventListener('pagehide', clear);
+		window.addEventListener('pageshow', checkSession);
+		window.addEventListener('focus', checkSession);
 		window.addEventListener('storage', tokenChanged);
 		window.addEventListener('blur', clear);
 		document.addEventListener('visibilitychange', clear);
 		return () => {
 			clear();
+			window.clearInterval(sessionCheck);
+			window.removeEventListener('pagehide', clear);
+			window.removeEventListener('pageshow', checkSession);
+			window.removeEventListener('focus', checkSession);
 			window.removeEventListener('storage', tokenChanged);
 			window.removeEventListener('blur', clear);
 			document.removeEventListener('visibilitychange', clear);

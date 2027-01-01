@@ -3520,6 +3520,7 @@
   "Search by role": "按角色验证检索效果",
   "Finance {{version}} · Six tasks tested with separate accountant and platform administrator permissions. Local test only.": "Finance {{version}} · 分别以会计和平台管理员的权限测试六项任务。仅为本地测试。",
   "Workflow regression": "业务流程回归测试",
+  "Follow-up regression": "补充流程回归测试",
   "Independent workflow test": "独立业务流程测试",
   "Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.": "Finance {{version}} · 六项业务流程分别使用模拟的会计和平台管理员权限。检索调优时使用过这组题目。",
   "Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.": "Finance {{version}} · 针对相同六项流程独立出题，固定排序规则后在本地测试。未授予线上访问权限。",

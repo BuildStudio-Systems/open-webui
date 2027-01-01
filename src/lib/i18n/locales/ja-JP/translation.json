@@ -3496,6 +3496,7 @@
   "Search by role": "役割別の検索評価",
   "Finance {{version}} · Six tasks tested with separate accountant and platform administrator permissions. Local test only.": "Finance {{version}} · 会計担当者とプラットフォーム管理者の権限を分け、6 つの業務をローカルで検証しました。",
   "Workflow regression": "業務フローの回帰テスト",
+  "Follow-up regression": "追加の業務フロー回帰テスト",
   "Independent workflow test": "業務フローの独立テスト",
   "Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.": "Finance {{version}} · 会計担当者とプラットフォーム管理者の権限を模擬して 6 つの業務を検証しました。設問は検索の調整にも使用しています。",
   "Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.": "Finance {{version}} · 同じ 6 つの業務について独立に作成した設問を使い、順位付けのルールを固定した後にローカルで検証しました。本番のアクセス権限は付与していません。",

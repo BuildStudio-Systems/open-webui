@@ -167,6 +167,22 @@ def _include(stream, kind, row):
     stream.update(b'\n')
 
 
+async def _close_cursor(rows):
+    # SQLAlchemy closes server cursors asynchronously. If a buffered row
+    # observed cancel() before the next await, that await can itself be
+    # cancelled. Complete the close before leaving the read-only transaction.
+    cleanup = asyncio.create_task(rows.close())
+    cancelled = False
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            cancelled = True
+    cleanup.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 @asynccontextmanager
 async def _scan(db, statement, run, count=100):
     """Check buffered rows too. A full batch can complete without yielding to the event loop."""
@@ -183,7 +199,7 @@ async def _scan(db, statement, run, count=100):
     try:
         yield checked()
     finally:
-        await rows.close()
+        await _close_cursor(rows)
     run.check()
 
 

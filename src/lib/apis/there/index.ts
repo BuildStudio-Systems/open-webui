@@ -301,6 +301,7 @@ export type OfficeCatalogInventory = {
 		may_initialize: number;
 		may_contact_provider: number;
 		may_archive_pdf: number;
+		may_record_issuance: number;
 		may_save_before_read: number;
 	};
 	executable: number;
@@ -851,12 +852,18 @@ const validInventory = (row: OfficeCatalogInventory) =>
 		row.by_channel?.action
 	].every(isCount);
 
-// The first four effects can overlap. Save-before-read paths form a separate group.
+// The first five effects can overlap. Save-before-read paths form a separate group.
 const validReviewedEffects = (row: OfficeCatalogInventory) => {
 	const data = row.reviewed_effects;
-	if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 6)
+	if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 7)
 		return false;
-	const counts = [data.may_lock, data.may_initialize, data.may_contact_provider, data.may_archive_pdf];
+	const counts = [
+		data.may_lock,
+		data.may_initialize,
+		data.may_contact_provider,
+		data.may_archive_pdf,
+		data.may_record_issuance
+	];
 	const saveBeforeRead = data.may_save_before_read;
 	return (
 		isCount(data.distinct) &&

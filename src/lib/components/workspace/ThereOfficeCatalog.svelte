@@ -806,7 +806,7 @@
 						<span class="ms-1 tabular-nums">({number.format(effects.distinct)})</span>
 					</summary>
 					<dl class="mt-3 grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
-						{#each [['Acquire a lock', effects.may_lock], ['Create missing records', effects.may_initialize], ['Contact a provider', effects.may_contact_provider], ['Archive a PDF', effects.may_archive_pdf]] as [label, count]}
+						{#each [['Acquire a lock', effects.may_lock], ['Create missing records', effects.may_initialize], ['Contact a provider', effects.may_contact_provider], ['Archive a PDF', effects.may_archive_pdf], ['Record export issuance', effects.may_record_issuance]] as [label, count]}
 							<div class="flex items-baseline justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-850">
 								<dt class={secondary}>{$i18n.t(String(label))}</dt>
 								<dd class="font-medium tabular-nums">{number.format(Number(count))}</dd>
@@ -821,7 +821,7 @@
 						</div>
 					</dl>
 					<p class="mt-2 {secondary}" data-office-save-before-read>
-						{$i18n.t('The first four counts can overlap. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.')}
+						{$i18n.t('The first five counts can overlap. Issuance does not confirm receipt. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.')}
 					</p>
 				</details>
 			{/if}

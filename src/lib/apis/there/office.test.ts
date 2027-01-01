@@ -31,6 +31,7 @@ const source = {
 		may_initialize: 8,
 		may_contact_provider: 1,
 		may_archive_pdf: 2,
+		may_record_issuance: 0,
 		may_save_before_read: 2
 	},
 	reviewed_navigation: 72,
@@ -1033,6 +1034,10 @@ describe('THERE business catalog', () => {
 		{ reviewed_effects: { ...source.reviewed_effects, may_initialize: false } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_lock: -1 } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_archive_pdf: 1.5 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_record_issuance: undefined } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_record_issuance: -1 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_record_issuance: 12 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_record_issuance: '1' } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_contact_provider: '1' } },
 		{ reviewed_effects: { ...source.reviewed_effects, route: '/private' } },
 		{ reviewed_held_relations: 1141 },
@@ -1043,6 +1048,12 @@ describe('THERE business catalog', () => {
 	])('rejects mixed or impossible released coverage before rendering', async (patch) => {
 		setup({ ...overview, source_catalog: { ...source, ...patch } });
 		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('counts overlapping issuance warnings without treating them as receipt', async () => {
+		const effects = { ...source.reviewed_effects, may_record_issuance: 11 };
+		setup({ ...overview, source_catalog: { ...source, reviewed_effects: effects } });
+		expect((await getOfficeCatalog('test-session')).source_catalog.reviewed_effects).toEqual(effects);
 	});
 
 	it('rejects an executable candidate even from a legacy source without status', async () => {

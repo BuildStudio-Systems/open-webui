@@ -175,7 +175,7 @@ describe('Office catalog refresh lifecycle', () => {
 	it.each(['en-US', 'ja-JP', 'zh-CN'])('labels potentially saving paths separately in %s', (language) => {
 		const label = 'May save price list changes before reading';
 		const explanation =
-			'The first four counts can overlap. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.';
+			'The first five counts can overlap. Issuance does not confirm receipt. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.';
 		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
 		expect(source).toContain('data-office-effect="save-before-read"');
 		expect(source).toContain('number.format(effects.may_save_before_read)');
@@ -183,6 +183,8 @@ describe('Office catalog refresh lifecycle', () => {
 		expect(source).toContain(`$i18n.t('${explanation}')`);
 		expect(translations[label]).toBeTruthy();
 		expect(translations[explanation]).toBeTruthy();
+		expect(source).toContain("['Record export issuance', effects.may_record_issuance]");
+		expect(translations['Record export issuance']).toBeTruthy();
 	});
 
 	it.each(['en-US', 'ja-JP', 'zh-CN'])('distinguishes independent workflow results from all regression groups in %s', (language) => {

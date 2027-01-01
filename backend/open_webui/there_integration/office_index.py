@@ -10,6 +10,7 @@ import re
 import time
 from collections import deque
 from contextvars import Context
+from copy import deepcopy
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -44,6 +45,53 @@ MAX_HISTORY_GENERATIONS = 2048
 MAX_HISTORY_REFERENCES = 250_000
 VERIFIED_ROLLBACK_BLOCKED = object()
 _reads = {}
+
+
+# Interactive readers of the same registered software metadata share only
+# in-flight work. Never share a user's proof, projection, query or audit.
+_metadata_reads = {}
+
+
+async def metadata(source, *, portfolio=False):
+    loop = asyncio.get_running_loop()
+    key = (loop, id(source), portfolio)
+    pending = _metadata_reads.get(key)
+    if pending is not None and pending[0].done():
+        pending = None
+    if pending is None:
+        def read():
+            if portfolio:
+                from open_webui.there_integration.office_portfolio import _verified_sources
+
+                return _verified_sources(source)
+            return source.load()
+
+        def finished(task):
+            current = _metadata_reads.get(key)
+            if current is not None and current[0] is task:
+                del _metadata_reads[key]
+            if not task.cancelled():
+                task.exception()
+
+        deadline = loop.time() + SOURCE_READ_SECONDS
+        task = loop.create_task(asyncio.to_thread(read), context=Context())
+        _metadata_reads[key] = (task, deadline)
+        task.add_done_callback(finished, context=Context())
+    else:
+        task, deadline = pending
+    # Cancelling one waiter must not cancel the shared thread or free its
+    # slot. Joining a stalled read never resets the first caller's deadline.
+    left = deadline - loop.time()
+    if left <= 0:
+        raise TimeoutError('metadata_read_busy')
+    done, _ = await asyncio.wait({task}, timeout=left)
+    if not done or loop.time() >= deadline:
+        raise TimeoutError('metadata_read_timeout')
+    if portfolio:
+        # Editions are frozen. The projection and its lookup table are not.
+        rows, editions_by_system = task.result()
+        return deepcopy(rows), editions_by_system.copy()
+    return task.result()
 
 
 async def _load_source(system, load):
@@ -221,19 +269,51 @@ async def _publish(db, system, generation, audit):
     ))
 
 
-async def published_snapshot(db, system, generation, *, lock=False, operation_id=None):
-    """Return one verified edition and its existing publication binding together."""
-    if not generation:
-        return None, None
-    query = sa.select(editions).where(editions.c.system == system, editions.c.generation == generation)
+def _transition(row, receipt, previous, target):
+    if row.delta != difference(previous.manifest if previous is not None else {}, row.manifest):
+        raise SourceFailure('invalid_difference')
+    if previous is not None and row.digest == previous.digest:
+        # A no-change sync never publishes a generation.
+        raise UnconfirmedPublication('unconfirmed_publication')
+    if receipt.action == 'office.catalog.rollback' and (
+        target is None or previous is None or target.digest != row.digest or not same_release(target, previous)
+    ):
+        raise UnconfirmedPublication('unconfirmed_publication')
+
+
+async def _transitions(db, system, first, last, *, lock=False, operation_id=None):
+    """At most two transitions plus their inputs, in two reads independent of history depth."""
+    if first < 1 or not first <= last <= first + 1:
+        raise SourceFailure('invalid_generation')
+    start = max(1, first - 2)
+    query = sa.select(editions).where(
+        editions.c.system == system, editions.c.generation.between(start, last),
+    ).order_by(editions.c.generation)
     if lock:
         query = query.with_for_update(read=True)
-    row = (await db.execute(query)).one_or_none()
-    if row is None:
+    rows = (await db.execute(query)).all()
+    if len(rows) != last - start + 1:
         raise SourceFailure('missing_snapshot')
-    validate(row)
-    receipts = await verify_publications(db, [row], lock=lock, operation_id=operation_id)
-    return row, receipts[generation].proof
+    versions = {row.generation: row for row in rows}
+    for number, row in enumerate(rows, start):
+        if row.generation != number:
+            raise SourceFailure('missing_snapshot')
+        validate(row)
+    receipts = await verify_publications(db, rows, lock=lock)
+    if operation_id is not None and receipts[last].id != operation_id:
+        raise UnconfirmedPublication('unconfirmed_publication')
+    for generation in range(first, last + 1):
+        _transition(
+            versions[generation], receipts[generation], versions.get(generation - 1), versions.get(generation - 2),
+        )
+    return versions, receipts[last].proof
+
+
+async def published_snapshot(db, system, generation, *, lock=False, operation_id=None):
+    if not generation:
+        return None, None
+    versions, proof = await _transitions(db, system, generation, generation, lock=lock, operation_id=operation_id)
+    return versions[generation], proof
 
 
 async def snapshot(db, system, generation, *, lock=False, operation_id=None):
@@ -342,13 +422,7 @@ async def _verified_history(db, system, generation):
                 created_at=row.created_at, updated_at=row.operation_updated_at, proof=row.proof,
             )
             _check_publication(row, receipt)
-            if row.delta != difference(previous.manifest if previous is not None else {}, row.manifest):
-                raise SourceFailure('invalid_difference')
-            if receipt.action == 'office.catalog.rollback' and (
-                restored is None or previous is None or restored.digest == previous.digest
-                or restored.digest != row.digest or not same_release(restored, previous)
-            ):
-                raise UnconfirmedPublication('unconfirmed_publication')
+            _transition(row, receipt, previous, restored)
             references.update(row.manifest.items())
             visible.appendleft(row)
             restored, previous = previous, row
@@ -710,30 +784,23 @@ async def _verify_replay(db, system, expected, prior):
     rollback = prior.action == 'office.catalog.rollback'
     if link is not None and (link.system != system or link.generation != expected + 1):
         raise SourceFailure('unconfirmed_operation')
-    base = await snapshot(db, system, expected, lock=True)
+    # An unchanged sync has no publication of its own. Check its base
+    # and (when present) the successor that bounds its receipt.
+    last = min(expected + 1, current.generation)
     if link is None:
-        # A no-change sync has no publication. It still requires a verified
-        # base. A later generation must carry its own intact publication.
-        if rollback or base is None or prior.updated_at < base.updated_at:
+        if rollback or not expected:
             raise SourceFailure('unconfirmed_operation')
-        result = base
-        if expected < current.generation:
-            following = await snapshot(db, system, expected + 1, lock=True)
-            if prior.updated_at > following.updated_at:
-                raise SourceFailure('unconfirmed_operation')
-    else:
-        if link.generation > current.generation:
-            raise SourceFailure('unconfirmed_operation')
-        result = await snapshot(db, system, link.generation, lock=True, operation_id=prior.id)
-        if (
-            result.delta != difference(base.manifest if base else {}, result.manifest)
-            or (base and result.digest == base.digest)
-        ):
-            raise SourceFailure('invalid_difference')
-        if rollback:
-            target = await snapshot(db, system, expected - 1, lock=True)
-            if target.digest != result.digest or not same_release(target, base):
-                raise SourceFailure('invalid_rollback_pair')
+    elif link.generation != last:
+        raise SourceFailure('unconfirmed_operation')
+    versions, _ = await _transitions(
+        db, system, max(1, expected), last, lock=True, operation_id=prior.id if link is not None else None,
+    )
+    if link is None and (
+        prior.updated_at < versions[expected].updated_at
+        or (expected < last and prior.updated_at > versions[last].updated_at)
+    ):
+        raise SourceFailure('unconfirmed_operation')
+    result = versions[expected if link is None else last]
     await verify_documents(db, result, lock=True)
 
 

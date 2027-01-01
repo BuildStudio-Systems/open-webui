@@ -1,7 +1,5 @@
 """Historical software metadata, never an employee or a production data source."""
 
-import asyncio
-
 from open_webui.there_integration import office_index as index
 
 SYSTEMS = ('order', 'share', 'slot', 'web')
@@ -46,7 +44,7 @@ def _verified_sources(source):
 async def prepare(db, source):
     """Read each historical head in a fixed order before locking any grant."""
     try:
-        rows, sources = await asyncio.to_thread(_verified_sources, source)
+        rows, sources = await index.metadata(source, portfolio=True)
     except (ValueError, OSError, TypeError, RecursionError):
         return []
     observations = {}

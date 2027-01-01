@@ -223,6 +223,7 @@ async def _history(db, stream, heads, run):
                 or type(row.generation) is not int
                 or row.generation != generations[name] + 1
                 or row.delta != index.difference(previous.get(name, {}), row.manifest)
+                or (releases[name] is not None and releases[name]['digest'] == row.digest)
             ):
                 raise index.SourceFailure('inconsistent_catalog_history')
             await index.verify_documents(db, row, check_read=run.check)

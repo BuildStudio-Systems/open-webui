@@ -361,7 +361,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
         async with asyncio.timeout(8):
             native, revalidate, finalize, _ = await employee_context(request, user)
             source = request.app.state.office_source
-            edition = await asyncio.to_thread(source.load)
+            edition = await index.metadata(source)
             deployment = source.deployment_check(edition)
             await confirm_deployment(deployment)
             async with get_async_db() as db:
@@ -529,7 +529,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             offline = False
             recheck_deployment = finalize = None
             try:
-                edition = await asyncio.to_thread(source.load)
+                edition = await index.metadata(source)
                 projection, recheck_deployment, finalize = await confirm_deployment(
                     lambda: source.prepare_inventory(edition)
                 )

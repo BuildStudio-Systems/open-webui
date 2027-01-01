@@ -77,7 +77,7 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
     from integrations.finance.office_locator.authority import AuthorityRejected, record_local_audit
     from integrations.knowledge_catalog.finance_guides import prepare
 
-    edition = await asyncio.to_thread(source.load)
+    edition = await index.metadata(source)
     deployment = source.deployment_check(edition)
     await read_proof(deployment)
     async with connect() as db:

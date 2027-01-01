@@ -262,6 +262,15 @@ export type OfficeCatalogInventory = {
 	reviewed_navigation?: number;
 	held: number;
 	reviewed_held_relations: number;
+	review_coverage?: {
+		linked_roots: number;
+		linked_in_policy: number;
+		web: number;
+		api: number;
+		get: number;
+		protocol: number;
+		action: number;
+	};
 	reviewed_effects?: {
 		distinct: number;
 		may_lock: number;
@@ -368,6 +377,13 @@ export type OfficeOperations = {
 	audit_status: 'normal' | 'warning' | 'full' | 'unverified';
 };
 
+type WorkflowRegression<Scope extends string> = OfficeSearchMetrics & {
+	scope: Scope;
+	cases: 36;
+	samples: 216;
+	languages: LanguageResults;
+};
+
 export type OfficeCatalog = {
 	status: 'ok';
 	system: 'finance';
@@ -389,14 +405,11 @@ export type OfficeCatalog = {
 		cases: 36;
 		samples: 216;
 	};
-	// Keep this new metric self-contained. Older clients reject unknown
-	// keys in search_languages but ignore extra top-level metrics.
-	followup_validation?: OfficeSearchMetrics & {
-		scope: 'isolated_followup';
-		cases: 36;
-		samples: 216;
-		languages: LanguageResults;
-	};
+	// Older clients reject new fields in search_languages, so each
+	// subsequent regression result carries its own language breakdown.
+	followup_validation?: WorkflowRegression<'isolated_followup'>;
+	regression_validation?: WorkflowRegression<'isolated_regression'>;
+	transfer_validation?: WorkflowRegression<'isolated_transfer'>;
 	holdout_validation?: OfficeSearchMetrics & {
 		scope: 'isolated_holdout';
 		cases: 36;
@@ -500,9 +513,13 @@ const validLanguageResults = (
 	);
 };
 
-const validFollowup = (result: OfficeCatalog['followup_validation'], version: string) =>
+const validRegression = (
+	result: OfficeCatalog['followup_validation' | 'regression_validation' | 'transfer_validation'],
+	version: string,
+	scope: 'isolated_followup' | 'isolated_regression' | 'isolated_transfer'
+) =>
 	result === undefined ||
-	(result?.scope === 'isolated_followup' &&
+	(result?.scope === scope &&
 		validSearchMetrics(result, version) &&
 		result.cases === 36 &&
 		result.samples === 216 &&
@@ -826,6 +843,31 @@ const validReviewedEffects = (row: OfficeCatalogInventory) => {
 	);
 };
 
+// Only approved GET links count. A linked page may still be outside
+// the local policy. Held Web records are a separate, non-navigation set.
+const validCoverage = (row: OfficeCatalogInventory) => {
+	const detail = row.review_coverage;
+	if (detail === undefined) return true;
+	if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
+	const { linked_roots, linked_in_policy, web, api, get, protocol, action } = detail;
+	const policy = row.reviewed_navigation;
+	const links = row.reviewed_held_relations;
+	return (
+		policy !== undefined &&
+		Object.keys(detail).length === 7 &&
+		[linked_roots, linked_in_policy, web, api, get, protocol, action].every(isCount) &&
+		linked_roots <= Math.min(links, row.navigation_candidates) &&
+		(links === 0) === (linked_roots === 0) &&
+		linked_in_policy <= Math.min(policy, linked_roots) &&
+		policy + linked_roots - linked_in_policy <= row.navigation_candidates &&
+		web + row.navigation_candidates === row.by_channel.web &&
+		api + links === row.by_channel.api &&
+		get + links === 545 &&
+		protocol === row.by_channel.protocol && action === row.by_channel.action &&
+		web + api + protocol + action + links === row.held
+	);
+};
+
 // The reviewed 576 release is immutable. Only its source-review count can grow.
 const validFinanceSource = (row: OfficeCatalogInventory) =>
 	validInventory(row) &&
@@ -836,7 +878,8 @@ const validFinanceSource = (row: OfficeCatalogInventory) =>
 	row.navigation_candidates === 90 &&
 	(row.reviewed_navigation === undefined || row.reviewed_navigation === 72) &&
 	row.executable === 0 &&
-	row.reviewed_held_relations <= row.held &&
+	row.reviewed_held_relations <= 545 &&
+	validCoverage(row) &&
 	validReviewedEffects(row) &&
 	Object.keys(row.by_channel).length === 4 &&
 	row.by_channel.web === 119 &&
@@ -864,6 +907,7 @@ const validCandidates = ({
 		row.executable === 0 &&
 		row.reviewed_held_relations === 0 &&
 		row.reviewed_effects === undefined &&
+		row.review_coverage === undefined &&
 		Object.keys(row.by_channel).length === 4 &&
 		web === 12 &&
 		api === 22 &&
@@ -961,7 +1005,9 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validScopedValidation(result.role_validation, result.source_catalog.version, 'isolated_roles') ||
 		!validScopedValidation(result.workflow_validation, result.source_catalog.version, 'isolated_workflows') ||
 		!validScopedValidation(result.holdout_validation, result.source_catalog.version, 'isolated_holdout') ||
-		!validFollowup(result.followup_validation, result.source_catalog.version) ||
+		!validRegression(result.followup_validation, result.source_catalog.version, 'isolated_followup') ||
+		!validRegression(result.regression_validation, result.source_catalog.version, 'isolated_regression') ||
+		!validRegression(result.transfer_validation, result.source_catalog.version, 'isolated_transfer') ||
 		!validSearchLanguages(result) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||

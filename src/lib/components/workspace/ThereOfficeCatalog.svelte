@@ -129,6 +129,7 @@
 	let busy = false;
 	let confirming = false;
 	let showHistory = false;
+	let showAllTests = false;
 	let message = '';
 	let receipt: OfficeUpdateReceipt['status'] | undefined;
 	let catalogOutcome = false;
@@ -171,6 +172,7 @@
 		deployment = 'unverified';
 		secondsLeft = 0;
 		snapshot = null;
+		showAllTests = false;
 		pendingPortfolio = false;
 		portfolioNotice = undefined;
 		busy = false;
@@ -453,6 +455,11 @@
 	{/if}
 	{#if snapshot}
 		{@const source = snapshot.source_catalog}
+		{@const metrics = [
+			snapshot.holdout_validation, snapshot.validation, snapshot.transfer_validation,
+			snapshot.regression_validation, snapshot.followup_validation, snapshot.workflow_validation,
+			snapshot.role_validation, snapshot.retrieval
+		].filter((item): item is NonNullable<typeof item> => item !== undefined)}
 		{@const index = snapshot.index}
 		{@const rollback = financeRollbackPreview(snapshot)}
 		{@const confirmed = deployment === 'source_version_confirmed'}
@@ -594,7 +601,7 @@
 				{source.version}
 			</h3>
 			<dl class="grid grid-cols-2 gap-4 sm:grid-cols-4">
-				{#each [['Source records', source.total], ['Eligible for navigation', source.navigation_candidates], ['Pending review', source.held], ['Executable actions', source.executable]] as [label, count]}
+				{#each [['Source records', source.total], ['Eligible for navigation', source.navigation_candidates], ['Non-navigation records on hold', source.held], ['Executable actions', source.executable]] as [label, count]}
 					<div>
 						<dt class={secondary}>{$i18n.t(String(label))}</dt>
 						<dd class="text-xl font-semibold tabular-nums">{number.format(Number(count))}</dd>
@@ -654,6 +661,36 @@
 					{$i18n.t('Reviewing a link does not enable API access.')}
 				</p>
 			</div>
+			{#if source.review_coverage}
+				{@const coverage = source.review_coverage}
+				<details class="min-w-0 border-t border-gray-100 pt-3 dark:border-gray-800" data-office-breakdown>
+					<summary class="cursor-pointer text-sm font-medium">{$i18n.t('Review coverage by channel')}</summary>
+					<dl class="mt-3 space-y-1">
+						<div class="flex justify-between gap-3">
+							<dt>{$i18n.t('Root pages with reviewed links')}</dt>
+							<dd class="shrink-0 tabular-nums">{coverage.linked_roots} / {source.navigation_candidates}</dd>
+						</div>
+						<div class="flex justify-between gap-3">
+							<dt class={secondary}>{$i18n.t('Also covered by local policy')}</dt>
+							<dd class="tabular-nums">{coverage.linked_in_policy}</dd>
+						</div>
+					</dl>
+					<h4 class="mt-3 text-sm font-medium">{$i18n.t('Records still missing a link')}</h4>
+					<dl class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+						{#each Object.entries(channels) as [key, label]}
+							<div class="min-w-0 rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-850" data-review-channel={key}>
+								<dt class={secondary}>{$i18n.t(label)}</dt>
+								<dd class="font-medium tabular-nums">{number.format(coverage[key as keyof typeof channels])}</dd>
+							</div>
+						{/each}
+					</dl>
+					<div class="mt-2 flex justify-between gap-3">
+						<span>{$i18n.t('GET requests within the API total')}</span>
+						<strong class="tabular-nums" data-review-get>{number.format(coverage.get)}</strong>
+					</div>
+					<p class="mt-2 {secondary}">{$i18n.t('These are source counts. They do not indicate your access rights.')}</p>
+				</details>
+			{/if}
 			{#if source.reviewed_effects}
 				{@const effects = source.reviewed_effects}
 				<details class="min-w-0 border-t border-gray-100 pt-3 dark:border-gray-800" data-office-effects>
@@ -858,26 +895,43 @@
 				</div>
 			{/if}
 		</article>
-		{#each [snapshot.retrieval, snapshot.validation, snapshot.role_validation, snapshot.workflow_validation, snapshot.followup_validation, snapshot.holdout_validation] as metric}
+		{#if metrics.length}
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<h3 class="font-semibold">{$i18n.t('Search quality')}</h3>
+				{#if metrics.length > 1}
+					<button type="button" class="rounded-lg border border-gray-200 px-3 py-2 dark:border-gray-700"
+						data-office-show-tests aria-expanded={showAllTests} on:click={() => (showAllTests = !showAllTests)}>
+						{$i18n.t(showAllTests ? 'Show fewer test groups' : 'Show all test groups')}
+					</button>
+				{/if}
+			</div>
+		{/if}
+		{#each showAllTests ? metrics : metrics.slice(0, 1) as metric (metric.scope)}
 			{#if metric}
 				{@const roles = metric.scope === 'isolated_roles'}
 				{@const workflows = metric.scope === 'isolated_workflows'}
 				{@const holdout = metric.scope === 'isolated_holdout'}
 				{@const validation = metric.scope !== 'isolated_fixture'}
 				{@const denominator = number.format(validation ? metric.cases : metric.samples)}
-				{@const split = metric.scope === 'isolated_followup'
+				{@const split = 'languages' in metric
 					? metric.languages
 					: validation
 					? snapshot.search_languages?.[holdout ? 'holdout_validation' : workflows ? 'workflow_validation' : roles ? 'role_validation' : 'validation']
 					: undefined}
 				<section
-					data-office-metric={metric.scope === 'isolated_followup' ? 'followup' : holdout ? 'holdout' : workflows ? 'workflows' : roles ? 'roles' : validation ? 'validation' : 'regression'}
+					data-office-metric={metric.scope === 'isolated_fixture' ? 'regression'
+						: metric.scope === 'isolated_regression' ? 'fields'
+						: metric.scope.replace('isolated_', '')}
 					class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
 				>
 					<header class="flex flex-wrap items-center justify-between gap-2">
 						<h3 class="text-base font-semibold">
 							{#if holdout}
 								{$i18n.t('Independent workflow test')}
+							{:else if metric.scope === 'isolated_regression'}
+								{$i18n.t('Filter and field regression')}
+							{:else if metric.scope === 'isolated_transfer'}
+								{$i18n.t('Company export regression')}
 							{:else if metric.scope === 'isolated_followup'}
 								{$i18n.t('Follow-up regression')}
 							{:else if workflows}
@@ -898,7 +952,7 @@
 								{$i18n.t('Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.', {
 									version: metric.version
 								})}
-							{:else if workflows || metric.scope === 'isolated_followup'}
+							{:else if workflows || 'languages' in metric}
 								{$i18n.t('Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.', {
 									version: metric.version
 								})}

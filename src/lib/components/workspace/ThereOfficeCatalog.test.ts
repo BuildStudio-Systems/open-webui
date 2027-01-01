@@ -137,6 +137,8 @@ describe('Office catalog refresh lifecycle', () => {
 		const labels = [
 			'Workflow regression',
 			'Follow-up regression',
+			'Filter and field regression',
+			'Company export regression',
 			'Independent workflow test',
 			'Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.',
 			'Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.',
@@ -146,7 +148,10 @@ describe('Office catalog refresh lifecycle', () => {
 			expect(source).toContain(`$i18n.t('${label}'`);
 			expect(translations[label]).toBeTruthy();
 		}
-		expect(source).toContain("data-office-metric={metric.scope === 'isolated_followup' ? 'followup' : holdout ? 'holdout' : workflows ? 'workflows' : roles ? 'roles'");
+		expect(source).toContain("snapshot.holdout_validation, snapshot.validation, snapshot.transfer_validation");
+		expect(source).toContain("showAllTests ? metrics : metrics.slice(0, 1)");
+		expect(source).toContain("metric.scope === 'isolated_regression' ? 'fields'");
+		expect(source).toContain("metric.scope.replace('isolated_', '')");
 		expect(source).toContain('validation ? metric.cases : metric.samples');
 		expect(source).toContain("holdout ? 'holdout_validation' : workflows ? 'workflow_validation' : roles ? 'role_validation'");
 	});

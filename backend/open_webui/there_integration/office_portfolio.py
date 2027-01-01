@@ -52,8 +52,7 @@ async def prepare(db, source):
     observations = {}
     for system in sources:
         try:
-            rollback, details = await index.describe(db, sources[system])
-            observations[system] = (rollback, details)
+            observations[system] = await index.describe(db, sources[system])
         except index.SourceFailure:
             # Invalid history does not prevent other systems from being reviewed.
             continue

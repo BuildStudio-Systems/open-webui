@@ -415,6 +415,25 @@ async def _last_update(db, system, current, version):
 
 
 async def describe(db, source, *, offline=False):
+    if db.get_bind().dialect.name != 'sqlite':
+        return await _describe_once(db, source, offline=offline)
+    # SQLite has no shared row lock. A successful no-op or a failed check
+    # can move the schedule without creating a new edition. Keep the head
+    # and its receipt together for Finance and the historical indexes.
+    for _ in range(2):
+        rollback, details = await _describe_once(db, source, offline=offline)
+        current = await state(db, source.system)
+        if (
+            current.generation == details['generation']
+            and current.failures == details['failures']
+            and current.next_check == details['next_check']
+            and current.paused == details['paused']
+        ):
+            return rollback, details
+    raise SourceFailure('catalog_head_changed')
+
+
+async def _describe_once(db, source, *, offline):
     current = await state(db, source.system, lock=True)
     pending = {}
     try:

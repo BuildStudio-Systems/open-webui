@@ -887,6 +887,33 @@ describe('Finance index history and automatic checks', () => {
 });
 
 describe('THERE business catalog', () => {
+	const detail = {
+		linked_roots: 74, linked_in_policy: 65, web: 29, api: 755, get: 266, protocol: 71, action: 6
+	};
+	const reviewed = { ...source, reviewed_held_relations: 279, review_coverage: detail };
+
+	it('keeps linked roots separate from local policy and held Web records', async () => {
+		setup({ ...overview, source_catalog: reviewed });
+		const result = await getOfficeCatalog('test-session');
+		expect(result.source_catalog.review_coverage).toEqual(detail);
+		expect(result.candidate_catalogs[0]).not.toHaveProperty('review_coverage');
+	});
+
+	it.each([
+		{ linked_roots: 91 }, { linked_roots: 0 }, { linked_in_policy: 73 },
+		{ linked_in_policy: 75 }, { linked_in_policy: 55 }, { linked_in_policy: 1.25 },
+		{ web: 0, api: 784 }, { api: 756 }, { get: 267 }, { get: '266' },
+		{ protocol: -1 }, { action: false }, { path: 'unreviewed' }, { web: undefined }
+	])('rejects inconsistent review counts before display %#', async (patch) => {
+		setup({ ...overview, source_catalog: { ...reviewed, review_coverage: { ...detail, ...patch } } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([null, [], false, 'missing'])('rejects malformed review counts %#', async (review_coverage) => {
+		setup({ ...overview, source_catalog: { ...reviewed, review_coverage } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	it('accepts two additional price-list save-before-read routes only on the released source', async () => {
 		setup(overview);
 		const { source_catalog, candidate_catalogs } = await getOfficeCatalog('test-session');
@@ -921,6 +948,7 @@ describe('THERE business catalog', () => {
 		{ reviewed_effects: { ...source.reviewed_effects, may_contact_provider: '1' } },
 		{ reviewed_effects: { ...source.reviewed_effects, route: '/private' } },
 		{ reviewed_held_relations: 1141 },
+		{ reviewed_held_relations: 546 },
 		{ executable: 1 },
 		{ by_channel: { ...source.by_channel, web: 120, api: 1033 } },
 		{ by_channel: { ...source.by_channel, extra: 1 } }
@@ -971,6 +999,7 @@ describe('THERE business catalog', () => {
 		{ executable: 1 },
 		{ reviewed_held_relations: 1 },
 		{ reviewed_effects: source.reviewed_effects },
+		{ review_coverage: detail },
 		{ by_channel: { ...candidate.by_channel, api: 23 } },
 		{ by_channel: { ...candidate.by_channel, web: 11, protocol: 13 } },
 		{ by_channel: { ...candidate.by_channel, api: 21, action: 6 } },
@@ -1042,6 +1071,26 @@ describe('THERE business catalog', () => {
 
 	const holdoutCheck = { ...roleCheck, scope: 'isolated_holdout' };
 	const followup = { ...roleCheck, scope: 'isolated_followup', languages: byLanguage };
+	for (const key of ['regression', 'transfer'] as const) {
+		const field = key + '_validation';
+		const scope = 'isolated_' + key;
+		const metric = { ...followup, scope };
+		it('accepts a separate regression breakdown for ' + key, async () => {
+			const report = { ...overview, [field]: metric, holdout_validation: holdoutCheck };
+			setup(report);
+			expect(await getOfficeCatalog('test-session')).toEqual(report);
+		});
+		it.each([
+			{ scope: 'isolated_holdout' }, { scope: 'isolated_followup' },
+			{ scope: key === 'transfer' ? 'isolated_regression' : 'isolated_transfer' },
+			{ version: '586' }, { samples: 36 }, { top3: 36 }, { languages: undefined },
+			{ languages: { ...byLanguage, en: null } }, { question: 'fixture' }
+		])('rejects invalid measurements for ' + key + ' %#', async (patch) => {
+			setup({ ...overview, [field]: { ...metric, ...patch } });
+			await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+		});
+	}
+
 	it('keeps feedback regression distinct from the current blind test', async () => {
 		const report = {
 			...overview, followup_validation: followup,

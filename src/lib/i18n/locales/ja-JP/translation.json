@@ -3584,6 +3584,7 @@
   "Historical index update failed. Retry with a new request.": "履歴インデックスを更新できませんでした。新たに要求してください。",
   "Historical index update unconfirmed. Check the index before retrying.": "履歴インデックスの更新結果は未確認です。状態を確認してから再試行してください。",
   "Historical index access changed. Review your permissions.": "履歴インデックスへのアクセスが制限されています。権限を確認してください。",
+  "Finance index update denied. You can still view the catalog.": "Finance のインデックスを更新する権限がありません。カタログは引き続き閲覧できます。",
   "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.": "過去の記録のみを表示しています。現行版は未確認で、案内・閲覧・実行はできません。",
   "Observed on": "確認日",
   "Published records": "公開済み",

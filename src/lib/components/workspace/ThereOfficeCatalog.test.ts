@@ -236,11 +236,135 @@ describe('Office catalog refresh lifecycle', () => {
 		expect(page.state.failed).toBe(true);
 		expect(page.state.catalogOutcome).toBe(true);
 		expect(page.state.snapshot).toBeNull();
+		expect(page.state.message).toBe('');
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(page.state.snapshot?.index.generation).toBe(3);
 		expect(page.state.message).toBe('The index changed. Review the latest version before retrying.');
 		expect(page.submit).toHaveBeenCalledTimes(1);
 	});
+
+	it('shows a Finance rollback only after a matching read-only recovery and clears it on advancement', async () => {
+		const page = mount();
+		const readOnly = overview(3, false);
+		readOnly.permissions.sync = false;
+		readOnly.access!.sync = false;
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2))
+			.mockRejectedValueOnce(new ThereRequestError(503, 'unavailable'))
+			.mockResolvedValueOnce(readOnly).mockResolvedValueOnce(overview(4));
+		page.submit.mockResolvedValue({ status: 'applied' });
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		page.confirm();
+		await page.refresh('rollback');
+		expect(page.state.failed).toBe(true);
+		expect(page.state.snapshot).toBeNull();
+		expect(page.state.confirming).toBe(false);
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.state.message).toBe('');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.snapshot).toBe(readOnly);
+		expect(page.state.message).toBe('Index restored');
+		expect(page.state.receipt).toBe('applied');
+		expect(page.state.portfolioNotice).toBeUndefined();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.state.message).toBe('');
+		expect(page.state.catalogOutcome).toBe(false);
+		expect(page.submit).toHaveBeenCalledTimes(1);
+		expect(page.submit).toHaveBeenCalledWith('rollback', 2, expect.any(AbortSignal), undefined);
+	});
+
+	it('rechecks inventory on a forbidden Finance write and keeps the read-only catalog', async () => {
+		const page = mount();
+		const readOnly = overview(2, false);
+		readOnly.permissions.sync = false;
+		readOnly.access!.sync = false;
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2)).mockResolvedValue(readOnly);
+		page.submit.mockRejectedValue(new ThereRequestError(403, 'forbidden'));
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await page.refresh('sync');
+		expect(page.state.snapshot).toBe(readOnly);
+		expect(page.state.message).toBe('Finance index update denied. You can still view the catalog.');
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.onDenied).not.toHaveBeenCalled();
+		await page.refresh('sync');
+		expect(page.submit).toHaveBeenCalledTimes(1);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		[401, 0], [404, 0], [403, 403], [200, 401], [200, 403], [200, 404]
+	] as const)('clears a Finance result on denied access (write %i, read %i)', async (write, read) => {
+		const page = mount();
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2));
+		if (read) page.getOfficeCatalog.mockRejectedValueOnce(new ThereRequestError(read, 'no access'));
+		if (write === 200) page.submit.mockResolvedValue({ status: 'applied' });
+		else page.submit.mockRejectedValue(new ThereRequestError(write, 'no access'));
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await page.refresh('sync');
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(read ? 2 : 1);
+		expect(page.onDenied).toHaveBeenCalledTimes(1);
+		expect(page.state.snapshot).toBeNull();
+		expect(page.state.catalogOutcome).toBe(false);
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.state.message).toBe('');
+		expect(page.submit).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['duplicate', 3, 'This request was already processed. No further update was made.'],
+		['unchanged', 2, 'The request completed without creating a new index generation.'],
+		['failed', 2, 'Catalog update failed. Retry with a new request.'],
+		['unconfirmed', 3, 'Update unconfirmed. Check the index before retrying.']
+	] as const)('pins a Finance %s result to the first authorized readback', async (outcome, generation, label) => {
+		const page = mount();
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2))
+			.mockResolvedValueOnce(overview(generation)).mockResolvedValueOnce(overview(generation + 1));
+		if (outcome === 'failed') page.submit.mockRejectedValue(new ThereRequestError(422, 'catalog_update_failed'));
+		else if (outcome === 'unconfirmed') page.submit.mockRejectedValue(new Error('timeout'));
+		else page.submit.mockResolvedValue({ status: outcome });
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await page.refresh('sync');
+		expect(page.state.message).toBe(label);
+		expect(page.state.receipt).toBe(outcome === 'failed' || outcome === 'unconfirmed' ? undefined : outcome);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.message).toBe('');
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.submit).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['missing inventory', 'unexpected generation', 'changed session', 'manual refresh'])(
+		'never revives a pending Finance receipt after %s',
+		async (reason) => {
+			const page = mount();
+			const recovery = overview(reason === 'unexpected generation' ? 4 : 3);
+			if (reason === 'missing inventory') delete recovery.access;
+			page.getOfficeCatalog.mockResolvedValueOnce(overview(2))
+				.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce(recovery)
+				.mockResolvedValue(overview(3));
+			page.submit.mockResolvedValue({ status: 'applied' });
+			page.start();
+			await vi.advanceTimersByTimeAsync(0);
+			await page.refresh('sync');
+			if (reason === 'manual refresh') await page.refresh();
+			if (reason === 'changed session') {
+				page.localStorage.token = 'other-session';
+				page.browser.dispatchEvent(new Event('focus'));
+				expect(page.onDenied).toHaveBeenCalledTimes(1);
+				expect(page.state.snapshot).toBeNull();
+			} else {
+				await vi.advanceTimersByTimeAsync(120_000);
+				expect(page.state.snapshot?.index.generation).toBe(3);
+			}
+			expect(page.state.receipt).toBeUndefined();
+			expect(page.state.message).toBe('');
+			expect(page.state.catalogOutcome).toBe(false);
+			expect(page.submit).toHaveBeenCalledTimes(1);
+		}
+	);
 
 	it.each([
 		['applied', 3, 'Previous historical index restored.'],

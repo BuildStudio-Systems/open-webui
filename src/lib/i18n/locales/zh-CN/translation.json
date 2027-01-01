@@ -3608,6 +3608,7 @@
   "Historical index update failed. Retry with a new request.": "历史索引更新失败，请重新发起请求。",
   "Historical index update unconfirmed. Check the index before retrying.": "历史索引更新结果未确认，请先核对再重试。",
   "Historical index access changed. Review your permissions.": "历史索引访问受限，请核对权限。",
+  "Finance index update denied. You can still view the catalog.": "无权更新 Finance 索引，仍可查看目录。",
   "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.": "仅列历史来源，现役版本待核验。定位、查看及执行权限均未开放。",
   "Observed on": "观察日期",
   "Published records": "发布记录",

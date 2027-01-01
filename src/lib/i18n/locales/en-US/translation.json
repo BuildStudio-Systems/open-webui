@@ -3596,6 +3596,7 @@
   "Historical index update failed. Retry with a new request.": "Historical index update failed. Retry with a new request.",
   "Historical index update unconfirmed. Check the index before retrying.": "Historical index update unconfirmed. Check the index before retrying.",
   "Historical index access changed. Review your permissions.": "Historical index access changed. Review your permissions.",
+  "Finance index update denied. You can still view the catalog.": "Finance index update denied. You can still view the catalog.",
   "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.": "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.",
   "Observed on": "Observed on",
   "Published records": "Published records",

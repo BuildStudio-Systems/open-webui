@@ -115,56 +115,64 @@ async def prepare(request, user):
         from integrations.operations.management_status import OperationsStatus
         from integrations.operations.status_registry import StatusRegistry
 
-        if (
-            type(resolver) is StatusRegistry
-            and getattr(request.app.state, 'office_operations_registry', None) is not resolver
-        ):
+        def registered():
+            return (
+                resolver is getattr(request.app.state, 'office_operations', None)
+                and (
+                    type(resolver) is not StatusRegistry
+                    or resolver is getattr(request.app.state, 'office_operations_registry', None)
+                )
+                and user.id == subject
+                and user.role == 'admin'
+            )
+
+        if not registered():
             return None
 
         async with asyncio.timeout(1.5):
+            resolving = time.time()
             provider = await resolver(request, user)
-            if type(provider) is not OperationsStatus:
+            resolved = time.time()
+            if type(provider) is not OperationsStatus or not registered() or resolved < resolving:
                 return None
             generation = provider.generation()
+
+            def still_current():
+                return registered() and provider.generation() is generation
+
             data = await _read(provider, subject)
-            if provider.generation() is not generation:
+            if not still_current():
                 return None
         started = time.time()
         first = _validate(data, started)
-        if first is None:
+        if first is None or started < resolved:
             return None
         initial_end = first.pop('expires_at')
     except Exception:
         return None
 
-    return _confirmation(request, user, subject, resolver, provider, generation, first, initial_end, started)
+    return _confirmation(request, user, subject, resolver, provider, still_current, first, initial_end, started)
 
 
-def _confirmation(request, user, subject, resolver, provider, generation, first, initial_end, started):
-    from integrations.operations.status_registry import StatusRegistry
-
-    def still_current():
-        return (
-            resolver is getattr(request.app.state, 'office_operations', None)
-            and (
-                type(resolver) is not StatusRegistry
-                or resolver is getattr(request.app.state, 'office_operations_registry', None)
-            )
-            and user.id == subject
-            and user.role == 'admin'
-            and provider.generation() is generation
-        )
-
+def _confirmation(request, user, subject, resolver, provider, still_current, first, initial_end, started):
     async def recheck():
         # Keep the exact registration, evidence and earliest expiry across the audit commit.
         try:
             async with asyncio.timeout(1.5):
-                if not still_current() or await resolver(request, user) is not provider:
+                resolving = time.time()
+                if not started <= resolving < initial_end or not still_current():
+                    return None
+                if await resolver(request, user) is not provider:
+                    return None
+                # A resolver can outlive a registration or its evidence lease.
+                # Do not spend a bounded reader slot on a retired sample.
+                resolved = time.time()
+                if not resolving <= resolved < initial_end or not still_current():
                     return None
                 current = await _read(provider, subject)
             finished = time.time()
             second = _validate(current, finished)
-            if second is None or finished < started or not still_current():
+            if second is None or not resolved <= finished < initial_end or not still_current():
                 return None
             deadline = min(initial_end, second.pop('expires_at'))
             if first != second:

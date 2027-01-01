@@ -106,20 +106,31 @@
 		unconfirmed: 'Historical index update unconfirmed. Check the index before retrying.',
 		denied: 'Historical index access changed. Review your permissions.'
 	};
-	type PortfolioOutcome =
+	const financeMessages = {
+		sync: 'Index synced',
+		rollback: 'Index restored',
+		unchanged: 'The request completed without creating a new index generation.',
+		duplicate: 'This request was already processed. No further update was made.',
+		conflict: 'The index changed. Review the latest version before retrying.',
+		failed: 'Catalog update failed. Retry with a new request.',
+		unconfirmed: 'Update unconfirmed. Check the index before retrying.',
+		denied: 'Finance index update denied. You can still view the catalog.'
+	};
+	type IndexOutcome =
 		| OfficeUpdateReceipt['status']
 		| 'conflict'
 		| 'failed'
 		| 'unconfirmed'
 		| 'denied';
-	type PortfolioNotice = {
-		system: OfficePortfolioSystem;
-		outcome: PortfolioOutcome;
+	type IndexNotice = {
+		system: OfficePortfolioSystem | undefined;
+		outcome: IndexOutcome;
 		label: string;
 		generation: number;
 		allowNext?: boolean;
 	};
-	let portfolioNotice: PortfolioNotice | undefined;
+	let pendingNotice: IndexNotice | undefined;
+	let portfolioNotice: IndexNotice | undefined;
 	let portfolioConfirm: OfficeReviewedSystem | undefined;
 	let expanded: Partial<Record<OfficePortfolioSystem, boolean>> = {};
 	const reviewTopics = {
@@ -175,6 +186,12 @@
 		clearOperations();
 	}
 
+	function hideNotice() {
+		portfolioNotice = undefined;
+		message = '';
+		receipt = undefined;
+	}
+
 	function clear() {
 		operation?.abort();
 		loseFocus();
@@ -184,10 +201,9 @@
 		snapshot = null;
 		showAllTests = false;
 		pendingPortfolio = false;
-		portfolioNotice = undefined;
+		pendingNotice = undefined;
+		hideNotice();
 		busy = false;
-		message = '';
-		receipt = undefined;
 		catalogOutcome = false;
 	}
 
@@ -241,24 +257,35 @@
 		}
 	}
 
-	function recheckPortfolioNotice(next: OfficeCatalog) {
-		const notice = portfolioNotice;
+	function recheckNotice(next: OfficeCatalog) {
+		hideNotice();
+		const notice = pendingNotice;
 		if (!notice) return;
-		const row = next.access?.portfolio
-			? next.reviewed_systems?.find((item) => item.system === notice.system)
-			: undefined;
-		const generation = row?.index?.generation;
-		// The write grant can expire independently of permission to read the result.
-		if (
-			!row?.permissions || generation == null ||
-			(generation !== notice.generation && !(notice.allowNext && generation === notice.generation + 1))
-		) {
-			portfolioNotice = undefined;
+		const row = notice.system
+			? next.access?.portfolio && next.reviewed_systems?.find((item) => item.system === notice.system)
+			: next;
+		if (!next.access?.inventory || !row || !row.permissions || !row.index) {
+			pendingNotice = undefined;
 			catalogOutcome = false;
-		} else if (notice.allowNext) {
-			// A duplicate or uncertain result does not identify a new generation.
-			// Pin it to the first authorized readback without inferring success.
-			portfolioNotice = { ...notice, generation, allowNext: false };
+			return;
+		}
+		const generation = row.index.generation;
+		// The write grant can expire independently of permission to read the result.
+		if (generation !== notice.generation && !(notice.allowNext && generation === notice.generation + 1)) {
+			pendingNotice = undefined;
+			catalogOutcome = false;
+			return;
+		}
+		// Pin an ambiguous result to the first authorized readback without inferring success.
+		if (notice.allowNext) pendingNotice = { ...notice, generation, allowNext: false };
+		if (notice.system) {
+			portfolioNotice = pendingNotice;
+		} else {
+			message = notice.label;
+			const outcome = notice.outcome;
+			if (outcome === 'applied' || outcome === 'duplicate' || outcome === 'unchanged') {
+				receipt = outcome;
+			}
 		}
 	}
 
@@ -292,53 +319,31 @@
 			if (action && prior?.index) {
 				catalogOutcome = true;
 				const generation = prior.index.generation;
+				let outcome: IndexOutcome;
 				try {
 					const { status } = await submit(action, generation, signal, system);
 					if (!isCurrent(signal)) return;
-					if (system) {
-						portfolioNotice = {
-							system,
-							outcome: status,
-							label: portfolioMessages[status === 'applied' ? action : status],
-							generation: status === 'applied' ? generation + 1 : generation,
-							allowNext: status === 'duplicate'
-						};
-					} else {
-						receipt = status;
-						if (status === 'duplicate') {
-							message = 'This request was already processed. No further update was made.';
-						} else if (status === 'unchanged') {
-							message = 'The request completed without creating a new index generation.';
-						} else {
-							message = action === 'sync' ? 'Index synced' : 'Index restored';
-						}
-					}
+					outcome = status;
 				} catch (error) {
 					if (!isCurrent(signal)) return;
+					// A forbidden write alone does not prove that catalog read access was revoked.
 					if (
-						denied(error) &&
-						(!system || (error instanceof ThereRequestError && error.status === 401))
+						error instanceof ThereRequestError &&
+						(error.status === 401 || (!system && error.status === 404))
 					)
 						throw error;
-					if (system) {
-						let outcome: Exclude<PortfolioOutcome, OfficeUpdateReceipt['status']> = 'unconfirmed';
-						if (denied(error)) outcome = 'denied';
-						else if (error instanceof ThereRequestError && error.catalogUpdateFailed)
-							outcome = 'failed';
-						else if (error instanceof ThereRequestError && error.status === 409)
-							outcome = 'conflict';
-						portfolioNotice = {
-							system, outcome, generation, label: portfolioMessages[outcome],
-							allowNext: outcome === 'unconfirmed' || outcome === 'conflict'
-						};
-					} else if (error instanceof ThereRequestError && error.catalogUpdateFailed) {
-						message = 'Catalog update failed. Retry with a new request.';
-					} else if (error instanceof ThereRequestError && error.status === 409) {
-						message = 'The index changed. Review the latest version before retrying.';
-					} else {
-						message = 'Update unconfirmed. Check the index before retrying.';
-					}
+					if (denied(error)) outcome = 'denied';
+					else if (error instanceof ThereRequestError && error.catalogUpdateFailed) outcome = 'failed';
+					else if (error instanceof ThereRequestError && error.status === 409) outcome = 'conflict';
+					else outcome = 'unconfirmed';
 				}
+				const labels = system ? portfolioMessages : financeMessages;
+				pendingNotice = {
+					system, outcome,
+					label: labels[outcome === 'applied' ? action : outcome],
+					generation: outcome === 'applied' ? generation + 1 : generation,
+					allowNext: outcome === 'duplicate' || outcome === 'unconfirmed' || outcome === 'conflict'
+				};
 			}
 			const requestedAt = performance.now();
 			const focus = document.hasFocus() ? focusEpoch : -1;
@@ -349,12 +354,7 @@
 				delete next.operations;
 				clearOperations();
 				if (polling) keepConfirmation(next);
-				recheckPortfolioNotice(next);
-				if (polling && !portfolioNotice && !next.permissions.sync && !next.permissions.rollback) {
-					message = '';
-					receipt = undefined;
-					catalogOutcome = false;
-				}
+				recheckNotice(next);
 				snapshot = next;
 				failed = false;
 				window.clearTimeout(verificationTimer);
@@ -377,8 +377,8 @@
 				window.clearTimeout(verificationTimer);
 				deployment = 'unverified';
 				secondsLeft = 0;
-				// No historical result is rendered without a fresh authorized snapshot.
-				// Keep only the scoped notice for the next read-only poll.
+				// Keep the scoped result private until a read-only poll confirms access again.
+				hideNotice();
 				snapshot = null;
 				clearConfirmation();
 				failed = true;
@@ -471,7 +471,7 @@
 			{$i18n.t(busy ? '刷新中…' : 'Refresh')}
 		</button>
 	</header>
-	{#if message}<p role="status" data-office-receipt={receipt}>{$i18n.t(message)}</p>{/if}
+	{#if snapshot && message}<p role="status" data-office-receipt={receipt}>{$i18n.t(message)}</p>{/if}
 	{#if pendingPortfolio}
 		<p role="status" class={secondary}>
 			{$i18n.t('Updating the historical index and checking access…')}

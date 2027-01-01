@@ -246,21 +246,27 @@ async def _last_update(db, system, current, version):
         # Only the rollback can explain a clean, newly paused generation.
         restored = generation < current.generation and current.paused and not current.failures
         actions = ('office.catalog.rollback',) if restored else ('office.catalog.sync', 'office.catalog.rollback')
+        # Collapse identical outcomes before taking the two newest groups.
+        # Arbitrarily many successful no-op checks can share a second with a
+        # failure. Limiting raw rows first could conceal the conflicting group.
+        fields = (audit.updated_at, audit.state, audit.error_code, audit.action)
         row = (await db.execute(
-            sa.select(audit.updated_at, audit.created_at, audit.state, audit.error_code, audit.action)
+            sa.select(*fields, sa.func.min(audit.created_at).label('first_start'),
+                      sa.func.max(audit.created_at).label('last_start'))
             .where(audit.resource_id == f'{system}:{generation}', audit.action.in_(actions))
-            .order_by(audit.updated_at.desc(), audit.created_at.desc())
+            .group_by(*fields)
+            .order_by(audit.updated_at.desc())
             .limit(2)
         )).all()
         if not row:
             continue
         latest = row[0]
         when = latest.updated_at
-        if not (0 < latest.created_at <= when <= min(int(time.time()), 253402300799)):
+        if not (0 < latest.first_start <= latest.last_start <= when <= min(int(time.time()), 253402300799)):
             return None
         if version and when < version.updated_at:
             return None
-        if len(row) == 2 and row[1].updated_at == when and row[1][2:] != latest[2:]:
+        if len(row) == 2 and row[1].updated_at == when:
             return None  # conflicting same-second results, no trusted ordering
         outcome = _update_outcome(current, version, generation, latest)
         if not outcome:

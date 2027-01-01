@@ -154,19 +154,85 @@ async def _documents(db, stream):
     return count
 
 
-async def _receipts(db, stream, generation):
+def _valid_operation(row, heads):
+    if not (0 < row.created_at <= row.updated_at <= min(int(time.time()), 253402300799)):
+        return False
+    if not row.user_id or not row.request_id or not row.id:
+        return False
+    reads = {'office.catalog.read': 'finance', 'office.operations.status.read': 'operations.status'}
+    if row.action in reads:
+        return row.resource_id == reads[row.action] and row.state == 'prepared' and row.error_code is None
+    if row.action not in ('office.catalog.sync', 'office.catalog.rollback'):
+        return False
+    scope = re.fullmatch(r'([a-z]+):(0|[1-9][0-9]{0,15})', row.resource_id or '')
+    if not scope or int(scope[2]) > heads.get(scope[1], -1):
+        return False
+    if row.action == 'office.catalog.rollback':
+        if int(scope[2]) < 2 or row.user_id == 'service:there-office-sync':
+            return False
+        if row.state == 'succeeded' and int(scope[2]) == heads[scope[1]]:
+            return False
+    if row.state == 'failed':
+        return row.error_code in ('source_timeout', 'source_unavailable')
+    return row.state == 'succeeded' and row.error_code is None
+
+
+async def _require_rollback_history(db, table):
+    # A successful rollback must create a new edition equal to the one
+    # immediately before its input, never just point the head backwards.
+    selected = index.editions.alias('selected')
+    base = index.editions.alias('base')
+    result = index.editions.alias('result')
+    scope = base.c.system + sa.literal(':') + sa.cast(base.c.generation, sa.Text)
+    valid = sa.exists().where(
+        scope == table.c.resource_id,
+        selected.c.system == base.c.system, result.c.system == base.c.system,
+        selected.c.generation == base.c.generation - 1,
+        result.c.generation == base.c.generation + 1,
+        selected.c.digest != base.c.digest, selected.c.digest == result.c.digest,
+        selected.c.revision == base.c.revision, selected.c.registry == base.c.registry,
+        sa.or_(base.c.system != 'finance', selected.c.version == base.c.version),
+        table.c.created_at <= result.c.updated_at, table.c.updated_at >= result.c.updated_at,
+    ).correlate(table)
+    invalid = sa.exists().where(
+        table.c.action == 'office.catalog.rollback', table.c.state == 'succeeded', ~valid,
+    )
+    if await db.scalar(sa.select(invalid)) is not False:
+        raise index.SourceFailure('invalid_catalog_operation')
+
+
+async def _require_operation_coverage(db, table):
+    # Every appended edition must have a committed write on its predecessor.
+    # These second-resolution rows establish coverage, not unique attribution.
+    edition = index.editions
+    predecessor = edition.c.system + sa.literal(':') + sa.cast(edition.c.generation - 1, sa.Text)
+    covered = sa.exists().where(
+        table.c.resource_id == predecessor,
+        table.c.action.in_(('office.catalog.sync', 'office.catalog.rollback')),
+        table.c.state == 'succeeded', table.c.error_code.is_(None),
+        table.c.created_at <= edition.c.updated_at, table.c.updated_at >= edition.c.updated_at,
+    ).correlate(edition)
+    if await db.scalar(sa.select(sa.exists().where(~covered).select_from(edition))) is not False:
+        raise index.SourceFailure('invalid_catalog_operation')
+
+
+async def _receipts(db, stream, heads):
     table = ThereOperation.__table__
     rows = await db.stream(sa.select(table).where(table.c.action.like('office.%')).order_by(table.c.id))
     receipts = 0
     async for row in rows.yield_per(100):
+        if not _valid_operation(row, heads):
+            raise index.SourceFailure('invalid_catalog_operation')
         _include(stream, 'operation', row)
         receipts += 1
+    await _require_operation_coverage(db, table)
+    await _require_rollback_history(db, table)
     events = 0
     rows = await db.stream(sa.select(audit).order_by(audit.c.id))
     async for row in rows.yield_per(100):
         if (
             type(row.generation) is not int
-            or not 0 < row.generation <= generation
+            or not 0 < row.generation <= heads['finance']
             or hashlib.sha256(_encode(row.event)).hexdigest() != row.event_sha256
         ):
             raise index.SourceFailure('invalid_catalog_audit')
@@ -210,7 +276,7 @@ async def _checkpoint(db, window, *, restored):
         if hashlib.sha256(_encode([FORMAT, heads, releases])).hexdigest() != window.release_sha256:
             raise index.SourceFailure('unexpected_recovery_release')
         documents = await _documents(db, stream)
-        receipts, events = await _receipts(db, stream, heads['finance'])
+        receipts, events = await _receipts(db, stream, heads)
     _authorize(window)
     context = asdict(window)
     del context['public_key']

@@ -244,7 +244,7 @@ async def employee_context(request, user):
             reject(403)
         require_providers()
 
-    async def finalize(receipt=None):
+    async def finalize(deployment, receipt=None):
         # Reconfirm Finance after slow Web and directory checks, then refuse
         # any Web logout or provider replacement during the Finance wait.
         await current_user(request, user)
@@ -253,10 +253,14 @@ async def employee_context(request, user):
             reject(403)
         await current_user(request, user)
         require_providers()
+        # The release owner may withdraw the version during either identity
+        # wait. Keep this lookup inside the selected generation and grant locks.
+        deadline = await asyncio.to_thread(deployment)
+        require_providers()
         if not await native.finish():
             reject(403)
         require_providers()
-        return check_deadline(request)
+        return min(deadline, check_deadline(request))
 
     return native, revalidate, finalize
 
@@ -269,14 +273,15 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
             native, revalidate, finalize = await employee_context(request, user)
             source = request.app.state.office_source
             edition = await asyncio.to_thread(source.load)
-            deadline = await asyncio.to_thread(source.deployment_deadline, edition)
+            deployment = source.deployment_check(edition)
+            await asyncio.to_thread(deployment)
             async with get_async_db() as db:
                 await office_navigation.active(db, edition, lock=True)
                 await revalidate(db)
-                final = await asyncio.to_thread(source.deployment_deadline, edition)
-                await finalize()
+                await asyncio.to_thread(deployment)
+                final = await finalize(deployment)
             check_deadline(request)
-            if time.time() >= min(deadline, final, native.deadline):
+            if time.time() >= min(final, native.deadline):
                 reject(503)
             if not native.valid():
                 reject(403)
@@ -340,7 +345,7 @@ def project_optional(projection, rights, reviewed, rechecked, automatic, now):
     # Keep each nine-field score compatible with a previously loaded client.
     projection.pop('search_languages', None)
     breakdown = {}
-    for name in ('validation', 'role_validation'):
+    for name in ('validation', 'role_validation', 'workflow_validation'):
         metric = projection.get(name)
         if metric and 'languages' in metric:
             breakdown[name] = metric.pop('languages')

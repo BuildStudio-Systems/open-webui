@@ -69,7 +69,8 @@ class DatabaseAudit:
 async def locate(source, native, query, connect, check, finalize):
     """A request reference is resolved by the trusted host, never by model arguments."""
     edition = await asyncio.to_thread(source.load)
-    initial_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
+    deployment = source.deployment_check(edition)
+    await asyncio.to_thread(deployment)
     async with connect() as db:
         generation = await active(db, edition)
     recorder = DatabaseAudit(connect, generation)
@@ -101,11 +102,11 @@ async def locate(source, native, query, connect, check, finalize):
             return {'status': 'denied', 'hits': []}
         # Recheck the one existing receipt after the deployment and identity
         # waits, while the exact grant, edition and selected rows remain locked.
-        final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
-        web_deadline = await finalize(recheck if keys else None)
+        await asyncio.to_thread(deployment)
+        web_deadline = await finalize(deployment, recheck if keys else None)
     if not native.valid():
         return {'status': 'denied', 'hits': []}
-    deadline = min(initial_deadline, final_deadline, native.deadline, web_deadline)
+    deadline = min(native.deadline, web_deadline)
     if time.time() >= deadline:
         raise index.SourceFailure('expired_session')
     if result['hits']:

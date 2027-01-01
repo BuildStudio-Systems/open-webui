@@ -131,6 +131,7 @@
 	let showHistory = false;
 	let message = '';
 	let receipt: OfficeUpdateReceipt['status'] | undefined;
+	let catalogOutcome = false;
 	let pendingPortfolio = false;
 	let failed = false;
 	let operation: AbortController | undefined;
@@ -147,27 +148,35 @@
 		timeStyle: 'short'
 	});
 
-	function clearOperations() {
-		focusEpoch++;
+	function clearConfirmation() {
 		confirming = false;
 		portfolioConfirm = undefined;
+	}
+
+	function clearOperations() {
 		window.clearTimeout(operationsTimer);
 		operations = undefined;
 	}
 
+	function loseFocus() {
+		focusEpoch++;
+		clearConfirmation();
+		clearOperations();
+	}
+
 	function clear() {
 		operation?.abort();
-		clearOperations();
+		loseFocus();
 		window.clearTimeout(verificationTimer);
 		deployment = 'unverified';
 		secondsLeft = 0;
 		snapshot = null;
-		confirming = false;
 		pendingPortfolio = false;
 		portfolioNotice = undefined;
 		busy = false;
 		message = '';
 		receipt = undefined;
+		catalogOutcome = false;
 	}
 
 	function isCurrent(signal: AbortSignal) {
@@ -182,7 +191,7 @@
 		error instanceof ThereRequestError && [401, 403, 404].includes(error.status);
 
 	function updateVerification(next: OfficeCatalog, requestedAt: number, signal: AbortSignal) {
-		if (!isCurrent(signal)) return;
+		if (!isCurrent(signal) || snapshot !== next) return;
 		const evidence = officeDeploymentState(next, requestedAt);
 		deployment = evidence.status;
 		secondsLeft = Math.ceil(evidence.remaining / 1000);
@@ -194,14 +203,40 @@
 		}
 	}
 
-	async function refresh(action?: 'sync' | 'rollback', target?: OfficeReviewedSystem) {
+	function keepConfirmation(next: OfficeCatalog) {
+		if (confirming && snapshot) {
+			const before = financeRollbackPreview(snapshot);
+			const after = financeRollbackPreview(next);
+			confirming =
+				!!before && !!after && snapshot.index.updated_at === next.index.updated_at &&
+				JSON.stringify(before) === JSON.stringify(after);
+		}
+		if (portfolioConfirm) {
+			const previous = portfolioConfirm;
+			const current = next.access?.portfolio
+				? next.reviewed_systems?.find((row) => row.system === previous.system)
+				: undefined;
+			const before = portfolioRollbackPreview(previous);
+			const after = current && portfolioRollbackPreview(current);
+			portfolioConfirm =
+				before && current && after && current.release === previous.release &&
+				current.observed_date === previous.observed_date &&
+				current.index?.updated_at === previous.index?.updated_at &&
+				current.index?.history?.[1]?.updated_at === previous.index?.history?.[1]?.updated_at &&
+				JSON.stringify(before) === JSON.stringify(after)
+					? current
+					: undefined;
+		}
+	}
+
+	async function refresh(action?: 'sync' | 'rollback', target?: OfficeReviewedSystem, polling = false) {
 		if (busy || document.hidden) return;
 		const system = target?.system;
 		const prior = system
 			? snapshot?.reviewed_systems?.find((row) => row.system === system)
 			: snapshot;
 		if (system && (!snapshot?.access?.portfolio || prior !== target)) return;
-		if (action && !prior?.permissions?.[action]) return;
+		if (action && (failed || !prior?.permissions?.[action])) return;
 		if (action === 'sync' && (confirming || portfolioConfirm)) return;
 		if (
 			action === 'rollback' &&
@@ -212,17 +247,17 @@
 				prior.index.status === 'source_unavailable')
 		)
 			return;
-		const open = { ...expanded };
-		if (system) open[system] = true;
-		clear();
+		if (system) expanded = { ...expanded, [system]: true };
+		if (!polling) clear();
 		operation = new AbortController();
 		const signal = operation.signal;
 		if (!isCurrent(signal)) return;
 		busy = true;
 		pendingPortfolio = !!target;
-		failed = false;
+		if (!polling) failed = false;
 		try {
 			if (action && prior?.index) {
+				catalogOutcome = true;
 				try {
 					const result = await submit(action, prior.index.generation, signal, system);
 					if (!isCurrent(signal)) return;
@@ -271,11 +306,24 @@
 				const status = next.operations;
 				// The main catalog and its verification timer can outlive this short lease.
 				delete next.operations;
-				expanded = open;
-				if (system && !next.reviewed_systems?.some((row) => row.system === system && row.index)) {
+				clearOperations();
+				if (polling) keepConfirmation(next);
+				const notice = portfolioNotice;
+				if (
+					notice &&
+					(!next.access?.portfolio ||
+						!next.reviewed_systems?.some((row) => row.system === notice.system && row.index))
+				) {
 					portfolioNotice = undefined;
 				}
+				if (polling && !next.permissions.sync && !next.permissions.rollback) {
+					message = '';
+					receipt = undefined;
+					catalogOutcome = false;
+				}
 				snapshot = next;
+				failed = false;
+				window.clearTimeout(verificationTimer);
 				updateVerification(next, requestedAt, signal);
 				if (status && focus === focusEpoch && document.hasFocus() && !document.hidden) {
 					const remaining = officeOperationsRemaining(status, requestedAt);
@@ -291,6 +339,12 @@
 				clear();
 				onDenied();
 			} else {
+				clearOperations();
+				window.clearTimeout(verificationTimer);
+				deployment = 'unverified';
+				secondsLeft = 0;
+				snapshot = null;
+				clearConfirmation();
 				portfolioNotice = undefined;
 				failed = true;
 			}
@@ -326,10 +380,10 @@
 		window.addEventListener('focus', checkSession);
 		// Same-tab account changes do not dispatch storage events.
 		const sessionCheck = window.setInterval(checkSession, 1000);
-		window.addEventListener('blur', clearOperations);
+		window.addEventListener('blur', loseFocus);
 		window.addEventListener('storage', tokenChanged);
 		const interval = window.setInterval(() => {
-			if (!failed) void refresh();
+			void refresh(undefined, undefined, true);
 		}, 60_000);
 		void refresh();
 		return () => {
@@ -339,7 +393,7 @@
 			window.removeEventListener('pageshow', restore);
 			window.removeEventListener('focus', checkSession);
 			window.clearInterval(sessionCheck);
-			window.removeEventListener('blur', clearOperations);
+			window.removeEventListener('blur', loseFocus);
 			window.removeEventListener('storage', tokenChanged);
 			window.clearInterval(interval);
 		};
@@ -391,7 +445,7 @@
 	{#if failed}
 		<p role="alert" class="text-red-600 dark:text-red-400">
 			{$i18n.t(
-				receipt
+				catalogOutcome
 					? 'Could not reload the catalog. Use Refresh to check the result without resubmitting.'
 					: 'Catalog unavailable. Refresh to try again.'
 			)}
@@ -614,8 +668,17 @@
 								<dd class="font-medium tabular-nums">{number.format(Number(count))}</dd>
 							</div>
 						{/each}
+						<div
+							data-office-effect="save-before-read"
+							class="flex items-baseline justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-850"
+						>
+							<dt class={secondary}>{$i18n.t('May save price list changes before reading')}</dt>
+							<dd class="font-medium tabular-nums">{number.format(effects.may_save_before_read)}</dd>
+						</div>
 					</dl>
-					<p class="mt-2 {secondary}">{$i18n.t('These counts overlap. No API calls are enabled.')}</p>
+					<p class="mt-2 {secondary}" data-office-save-before-read>
+						{$i18n.t('The first four counts can overlap. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.')}
+					</p>
 				</details>
 			{/if}
 		</article>
@@ -732,7 +795,7 @@
 					<button
 						type="button"
 						class={button}
-						disabled={index.previous_generation == null || confirming || !!portfolioConfirm}
+						disabled={busy || index.previous_generation == null || confirming || !!portfolioConfirm}
 						on:click={() => (confirming = true)}
 					>
 						<ClockRotateRight />{$i18n.t('Roll back index')}
@@ -742,7 +805,7 @@
 					<button
 						type="button"
 						class="rounded-xl bg-gray-900 px-4 py-2 font-medium text-white disabled:opacity-40 dark:bg-white dark:text-gray-900"
-						disabled={confirming || !!portfolioConfirm}
+						disabled={busy || confirming || !!portfolioConfirm}
 						on:click={() => refresh('sync')}
 					>
 						{$i18n.t(index.paused ? 'Sync and resume' : 'Sync now')}
@@ -789,24 +852,30 @@
 					<button
 						type="button"
 						class="{button} text-red-600 dark:text-red-400"
+						disabled={busy}
 						on:click={() => refresh('rollback')}>{$i18n.t('Confirm rollback')}</button
 					>
 				</div>
 			{/if}
 		</article>
-		{#each [snapshot.retrieval, snapshot.validation, snapshot.role_validation] as metric}
+		{#each [snapshot.retrieval, snapshot.validation, snapshot.role_validation, snapshot.workflow_validation] as metric}
 			{#if metric}
-				{@const scoped = metric.scope === 'isolated_roles'}
-				{@const validation = scoped || metric.scope === 'isolated_validation'}
+				{@const roles = metric.scope === 'isolated_roles'}
+				{@const workflows = metric.scope === 'isolated_workflows'}
+				{@const validation = metric.scope !== 'isolated_fixture'}
 				{@const denominator = number.format(validation ? metric.cases : metric.samples)}
-				{@const split = validation ? snapshot.search_languages?.[scoped ? 'role_validation' : 'validation'] : undefined}
+				{@const split = validation
+					? snapshot.search_languages?.[workflows ? 'workflow_validation' : roles ? 'role_validation' : 'validation']
+					: undefined}
 				<section
-					data-office-metric={scoped ? 'roles' : validation ? 'validation' : 'regression'}
+					data-office-metric={workflows ? 'workflows' : roles ? 'roles' : validation ? 'validation' : 'regression'}
 					class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
 				>
 					<header class="flex flex-wrap items-center justify-between gap-2">
 						<h3 class="text-base font-semibold">
-							{#if scoped}
+							{#if workflows}
+								{$i18n.t('New workflow questions')}
+							{:else if roles}
 								{$i18n.t('Search by role')}
 							{:else if validation}
 								{$i18n.t('Independent hybrid search validation')}
@@ -818,10 +887,15 @@
 					</header>
 					<p class={secondary}>
 						{#if validation}
-							{#if scoped}
+							{#if workflows}
+								{$i18n.t('Finance {{version}} · New scenarios across six tasks, with separate accountant and platform administrator permissions. Tested locally in isolation. These results grant no access.', {
+									version: metric.version
+								})}
+							{:else if roles}
 								{$i18n.t('Finance {{version}} · Six tasks tested with separate accountant and platform administrator permissions. Local test only.', {
 									version: metric.version
 								})}
+								{$i18n.t('Uses existing regression questions.')}
 							{:else}
 								{$i18n.t(
 									'Finance {{version}} · Independent synthetic questions across 15 pages with simulated permissions. This is a local test outside production.',
@@ -1044,7 +1118,7 @@
 												type="button"
 												data-portfolio-action="sync"
 												class="{button} max-w-full"
-												disabled={confirming || !!portfolioConfirm}
+												disabled={busy || confirming || !!portfolioConfirm}
 												on:click={() => refresh('sync', row)}
 											>
 												{$i18n.t(
@@ -1059,7 +1133,7 @@
 												type="button"
 												data-portfolio-action="rollback"
 												class="{button} max-w-full"
-												disabled={confirming || !!portfolioConfirm}
+												disabled={busy || confirming || !!portfolioConfirm}
 												on:click={() => (portfolioConfirm = row)}
 											>
 												{$i18n.t('Roll back historical index')}
@@ -1113,6 +1187,7 @@
 													type="button"
 													data-portfolio-action="confirm"
 													class="{button} max-w-full text-red-600 dark:text-red-400"
+													disabled={busy}
 													on:click={() => refresh('rollback', row)}
 													>{$i18n.t('Confirm historical rollback')}</button
 												>

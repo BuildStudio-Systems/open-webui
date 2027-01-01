@@ -268,6 +268,7 @@ export type OfficeCatalogInventory = {
 		may_initialize: number;
 		may_contact_provider: number;
 		may_archive_pdf: number;
+		may_save_before_read: number;
 	};
 	executable: number;
 };
@@ -382,9 +383,14 @@ export type OfficeCatalog = {
 		cases: 55;
 		samples: 330;
 	};
-	search_languages?: Partial<Record<'validation' | 'role_validation', LanguageResults>>;
+	search_languages?: Partial<Record<'validation' | 'role_validation' | 'workflow_validation', LanguageResults>>;
 	role_validation?: OfficeSearchMetrics & {
 		scope: 'isolated_roles';
+		cases: 36;
+		samples: 216;
+	};
+	workflow_validation?: OfficeSearchMetrics & {
+		scope: 'isolated_workflows';
 		cases: 36;
 		samples: 216;
 	};
@@ -436,9 +442,13 @@ const validRetrieval = (result: OfficeCatalog['retrieval'], version: string) =>
 		result.samples === 330 &&
 		result.top3 <= result.samples);
 
-const validRoleValidation = (result: OfficeCatalog['role_validation'], version: string) =>
+const validScopedValidation = (
+	result: OfficeCatalog['role_validation'] | OfficeCatalog['workflow_validation'],
+	version: string,
+	scope: 'isolated_roles' | 'isolated_workflows'
+) =>
 	result === undefined ||
-	(result?.scope === 'isolated_roles' &&
+	(result?.scope === scope &&
 		validSearchMetrics(result, version) &&
 		result.cases === 36 &&
 		result.samples === 216 &&
@@ -462,7 +472,7 @@ const validSearchLanguages = (catalog: OfficeCatalog) => {
 	if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.keys(groups).length)
 		return false;
 	return Object.keys(groups).every((name) => {
-		if (name !== 'validation' && name !== 'role_validation') return false;
+		if (name !== 'validation' && name !== 'role_validation' && name !== 'workflow_validation') return false;
 		const overall = catalog[name];
 		const group = groups[name];
 		if (!overall || !group || typeof group !== 'object' || Object.keys(group).length !== 3)
@@ -735,12 +745,15 @@ function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) 
 		return;
 	}
 	const available = hasOfficeReviewSource(row);
+	const records = row.published_records;
+	// Several directed links can leave each record. Retain the single-record summary format.
+	const maxLinks = records === 1 ? 1 : records * (records - 1);
 	if (
 		available &&
 		typeof links === 'number' &&
 		Number.isSafeInteger(links) &&
 		links > 0 &&
-		links <= row.published_records &&
+		links <= maxLinks &&
 		index.status === 'ready' &&
 		index.history?.[0]?.matches_source === true &&
 		officeReviewDate(index.history[0].version) === row.observed_date
@@ -768,18 +781,20 @@ const validInventory = (row: OfficeCatalogInventory) =>
 		row.by_channel?.action
 	].every(isCount);
 
-// Count unique flagged endpoints separately because a single GET can have several effects.
+// The first four effects can overlap. Save-before-read paths form a separate group.
 const validReviewedEffects = (row: OfficeCatalogInventory) => {
 	const data = row.reviewed_effects;
-	if (data === undefined) return true;
-	if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 5)
+	if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 6)
 		return false;
 	const counts = [data.may_lock, data.may_initialize, data.may_contact_provider, data.may_archive_pdf];
+	const saveBeforeRead = data.may_save_before_read;
 	return (
 		isCount(data.distinct) &&
-		counts.every((n) => isCount(n) && n <= data.distinct) &&
+		isCount(saveBeforeRead) &&
+		counts.every(isCount) &&
 		data.distinct <= row.reviewed_held_relations &&
-		data.distinct <= counts.reduce((sum, n) => sum + n, 0)
+		saveBeforeRead + Math.max(...counts) <= data.distinct &&
+		data.distinct <= saveBeforeRead + counts.reduce((sum, n) => sum + n, 0)
 	);
 };
 
@@ -915,7 +930,8 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validReviews(result.reviewed_systems) ||
 		!validRetrieval(result.retrieval, result.source_catalog.version) ||
 		!validValidation(result.validation, result.source_catalog.version) ||
-		!validRoleValidation(result.role_validation, result.source_catalog.version) ||
+		!validScopedValidation(result.role_validation, result.source_catalog.version, 'isolated_roles') ||
+		!validScopedValidation(result.workflow_validation, result.source_catalog.version, 'isolated_workflows') ||
 		!validSearchLanguages(result) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||

@@ -1,0 +1,267 @@
+import { readFileSync } from 'node:fs';
+import { compile } from 'svelte/compiler';
+import ts from 'typescript';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+	financeRollbackPreview,
+	portfolioRollbackPreview,
+	ThereRequestError,
+	type OfficeCatalog
+} from '../../apis/there';
+
+vi.mock('$lib/constants', () => ({ WEBUI_API_BASE_URL: '/api/v1' }));
+
+const filename = 'src/lib/components/workspace/ThereOfficeCatalog.svelte';
+const source = readFileSync(filename, 'utf8');
+const script = source.split('<script lang="ts">')[1].split('</script>')[0];
+const tree = ts.createSourceFile(filename, script, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+const statements = tree.statements
+	.filter((node) => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node))
+	.map((node) => node.getText(tree).replace(/^export let /, 'let '))
+	.join('\n');
+const code = ts.transpileModule(statements, {
+	compilerOptions: { target: ts.ScriptTarget.ES2022 }
+}).outputText;
+const instantiate = new Function(
+	'deps',
+	`
+const {onMount, window, document, localStorage, getOfficeCatalog, officeDeploymentState,
+	officeOperationsRemaining, financeRollbackPreview, portfolioRollbackPreview, ThereRequestError} = deps;
+${code}
+onDenied = deps.onDenied;
+submit = deps.submit;
+return { refresh, confirm: () => confirming = true, select: () => portfolioConfirm = snapshot.reviewed_systems[0],
+	get state() { return { snapshot, busy, failed, message, receipt, confirming, portfolioConfirm, catalogOutcome, operations }; } };
+`
+);
+
+const updated = 1_790_000_000;
+
+function overview(generation: number, rollback = true): OfficeCatalog {
+	const history = [generation, generation - 1].map((value) => ({
+		generation: value,
+		version: '576',
+		updated_at: updated,
+		matches_source: true,
+		added: 1,
+		changed: 0,
+		removed: 0
+	}));
+	return {
+		status: 'ok',
+		system: 'finance',
+		source_catalog: {
+			version: '576', catalog_status: 'released_source', total: 90,
+			by_channel: { web: 90, api: 0, protocol: 0, action: 0 }, navigation_candidates: 90,
+			held: 0, reviewed_held_relations: 0, executable: 0
+		},
+		source_deployment_status: 'unverified',
+		source_verified_at: null,
+		candidate_catalogs: [],
+		access: { inventory: true, portfolio: true, rollback, sync: true, business_data: false, execute: false },
+		permissions: { rollback, sync: true },
+		index: {
+			generation, previous_generation: generation - 1, updated_at: updated, status: 'ready',
+			added: 1, changed: 0, removed: 0, history
+		}
+	};
+}
+
+function reviewed(generation: number, rollback = true): OfficeCatalog {
+	const catalog = overview(generation);
+	catalog.reviewed_systems = [{
+		system: 'share', source_status: 'published_source', release: 'test-release',
+		observed_date: '2026-12-31', published_records: 1, pending_records: 0,
+		version_difference: 'unverified', locatable: false, viewable: false, executable: false,
+		index: { ...catalog.index, history: catalog.index.history?.map((entry) => ({ ...entry, version: '20261231' })) },
+		permissions: { rollback, sync: true }
+	}];
+	return catalog;
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => (resolve = done));
+	return { promise, resolve };
+}
+
+let cleanup: () => void;
+function mount() {
+	let setup!: () => () => void;
+	const browser = Object.assign(new EventTarget(), {
+		clearTimeout, setTimeout, clearInterval, setInterval
+	});
+	const document = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true });
+	const getOfficeCatalog = vi.fn();
+	const submit = vi.fn();
+	const onDenied = vi.fn();
+	const localStorage = { token: 'isolated-admin-session' };
+	const component = instantiate({
+		onMount: (callback: typeof setup) => (setup = callback), window: browser, document,
+		localStorage, getOfficeCatalog, submit, onDenied, financeRollbackPreview, portfolioRollbackPreview,
+		ThereRequestError, officeDeploymentState: () => ({ status: 'unverified', remaining: 0 }),
+		officeOperationsRemaining: () => 2_000
+	});
+	return { ...component, get state() { return component.state; }, getOfficeCatalog, submit, onDenied, browser, document, localStorage,
+		start: () => { cleanup = setup(); } };
+}
+
+describe('Office catalog refresh lifecycle', () => {
+	beforeEach(() => vi.useFakeTimers());
+	afterEach(() => {
+		cleanup?.();
+		vi.useRealTimers();
+	});
+
+	it('compiles the real Svelte component', () => {
+		expect(compile(source, { filename, generate: 'client' }).js.code).toContain('refresh');
+	});
+
+	it.each(['en-US', 'ja-JP', 'zh-CN'])('labels potentially saving paths separately in %s', (language) => {
+		const label = 'May save price list changes before reading';
+		const explanation =
+			'The first four counts can overlap. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.';
+		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
+		expect(source).toContain('data-office-effect="save-before-read"');
+		expect(source).toContain('number.format(effects.may_save_before_read)');
+		expect(source).toContain(`$i18n.t('${label}')`);
+		expect(source).toContain(`$i18n.t('${explanation}')`);
+		expect(translations[label]).toBeTruthy();
+		expect(translations[explanation]).toBeTruthy();
+	});
+
+	it.each(['en-US', 'ja-JP', 'zh-CN'])('distinguishes workflow questions from role regression in %s', (language) => {
+		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
+		const labels = [
+			'New workflow questions',
+			'Finance {{version}} · New scenarios across six tasks, with separate accountant and platform administrator permissions. Tested locally in isolation. These results grant no access.',
+			'Uses existing regression questions.'
+		];
+		for (const label of labels) {
+			expect(source).toContain(`$i18n.t('${label}'`);
+			expect(translations[label]).toBeTruthy();
+		}
+		expect(source).toContain("data-office-metric={workflows ? 'workflows' : roles ? 'roles'");
+		expect(source).toContain('validation ? metric.cases : metric.samples');
+		expect(source).toContain("workflows ? 'workflow_validation' : roles ? 'role_validation'");
+	});
+
+	it('recovers from a transient read error without submitting a write', async () => {
+		const page = mount();
+		page.getOfficeCatalog.mockRejectedValueOnce(new Error('temporarily unavailable'));
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(3));
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.failed).toBe(true);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(2);
+		expect(page.state.snapshot?.index.generation).toBe(3);
+		expect(page.state.failed).toBe(false);
+		expect(page.submit).not.toHaveBeenCalled();
+	});
+
+	it('keeps the manual write receipt until an explicit refresh after a periodic read', async () => {
+		const page = mount();
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2)).mockResolvedValue(overview(3));
+		page.submit.mockResolvedValue({ status: 'applied' });
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await page.refresh('sync');
+		expect(page.state.receipt).toBe('applied');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.receipt).toBe('applied');
+		expect(page.submit).toHaveBeenCalledTimes(1);
+		await page.refresh();
+		expect(page.state.receipt).toBeUndefined();
+	});
+
+	it('retains failure context for a read-only retry and never repeats a failed write', async () => {
+		const page = mount();
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2))
+			.mockRejectedValueOnce(new Error('temporarily unavailable')).mockResolvedValueOnce(overview(3));
+		page.submit.mockRejectedValueOnce(new ThereRequestError(409, 'conflict'));
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await page.refresh('sync');
+		expect(page.state.failed).toBe(true);
+		expect(page.state.catalogOutcome).toBe(true);
+		expect(page.state.snapshot).toBeNull();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.snapshot?.index.generation).toBe(3);
+		expect(page.state.message).toBe('The index changed. Review the latest version before retrying.');
+		expect(page.submit).toHaveBeenCalledTimes(1);
+	});
+
+	it('revalidates a confirmation after the poll and blocks double reads and actions while it is pending', async () => {
+		const page = mount();
+		const next = deferred<OfficeCatalog>();
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2)).mockReturnValueOnce(next.promise);
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		page.confirm();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.confirming).toBe(true);
+		expect(page.state.snapshot?.index.generation).toBe(2);
+		await page.refresh();
+		await page.refresh('rollback');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(2);
+		expect(page.submit).not.toHaveBeenCalled();
+		next.resolve(overview(3));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.confirming).toBe(false);
+		expect(page.state.snapshot?.index.generation).toBe(3);
+	});
+
+	it('keeps an unchanged historical preview but cancels it if its scope loses rollback access', async () => {
+		const page = mount();
+		const current = reviewed(2);
+		const unchanged = reviewed(2);
+		page.getOfficeCatalog.mockResolvedValueOnce(current).mockResolvedValueOnce(unchanged)
+			.mockResolvedValueOnce(reviewed(2, false));
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		page.select();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.portfolioConfirm).toBe(unchanged.reviewed_systems?.[0]);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.state.portfolioConfirm).toBeUndefined();
+	});
+
+	it('discards a late response after leaving the tab or changing sessions', async () => {
+		const page = mount();
+		const hidden = deferred<OfficeCatalog>();
+		const changed = deferred<OfficeCatalog>();
+		page.getOfficeCatalog.mockReturnValueOnce(hidden.promise).mockReturnValueOnce(changed.promise);
+		page.start();
+		page.document.hidden = true;
+		page.document.dispatchEvent(new Event('visibilitychange'));
+		hidden.resolve(overview(2));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.snapshot).toBeNull();
+		page.document.hidden = false;
+		page.document.dispatchEvent(new Event('visibilitychange'));
+		page.localStorage.token = 'another-isolated-session';
+		changed.resolve(overview(3));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.snapshot).toBeNull();
+		expect(page.onDenied).toHaveBeenCalledTimes(1);
+	});
+
+	it('drops an operations lease on blur, refuses the pending renewal, and still refreshes the main catalog', async () => {
+		const page = mount();
+		const pending = deferred<OfficeCatalog>();
+		const ops = { source_status: 'recent_snapshot' } as OfficeCatalog['operations'];
+		page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(2), operations: ops })
+			.mockReturnValueOnce(pending.promise);
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.operations).toBe(ops);
+		await vi.advanceTimersByTimeAsync(60_000);
+		page.browser.dispatchEvent(new Event('blur'));
+		pending.resolve({ ...overview(3), operations: ops });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.operations).toBeUndefined();
+		expect(page.state.snapshot?.index.generation).toBe(3);
+	});
+});

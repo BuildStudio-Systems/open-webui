@@ -25,7 +25,14 @@ const source = {
 	navigation_candidates: 90,
 	held: 1140,
 	reviewed_held_relations: 206,
-	reviewed_effects: { distinct: 11, may_lock: 8, may_initialize: 8, may_contact_provider: 1, may_archive_pdf: 2 },
+	reviewed_effects: {
+		distinct: 13,
+		may_lock: 8,
+		may_initialize: 8,
+		may_contact_provider: 1,
+		may_archive_pdf: 2,
+		may_save_before_read: 2
+	},
 	reviewed_navigation: 72,
 	executable: 0
 };
@@ -225,7 +232,19 @@ describe('Historical indexes with independent privileges', () => {
 	});
 
 	it.each([
+		['order', 6, 8],
+		['share', 7, 8],
+		['order', 6, 30]
+	])('retains valid directed relationships for %s with %i records', async (system, records, links) => {
+		const payload = await load({ system, published_records: records, historical_links: links });
+		expect(payload.reviewed_systems![0].historical_links).toBe(links);
+	});
+
+	it.each([
 		{ historical_links: 2 },
+		{ published_records: 0, historical_links: 1 },
+		{ published_records: 2, historical_links: 3 },
+		{ published_records: 6, historical_links: 31 },
 		{ historical_links: -1 },
 		{ historical_links: true },
 		{ historical_links: '1' },
@@ -864,6 +883,13 @@ describe('Finance index history and automatic checks', () => {
 });
 
 describe('THERE business catalog', () => {
+	it('accepts two additional price-list save-before-read routes only on the released source', async () => {
+		setup(overview);
+		const { source_catalog, candidate_catalogs } = await getOfficeCatalog('test-session');
+		expect(source_catalog.reviewed_effects).toEqual(source.reviewed_effects);
+		expect(candidate_catalogs[0]).not.toHaveProperty('reviewed_effects');
+	});
+
 	it.each([
 		{ version: '586' },
 		{ version: '576-dev' },
@@ -873,10 +899,17 @@ describe('THERE business catalog', () => {
 		{ reviewed_navigation: 73 },
 		{ reviewed_navigation: null },
 		{ reviewed_navigation: false },
+		{ reviewed_effects: undefined },
 		{ reviewed_effects: null },
 		{ reviewed_effects: {} },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 11, may_save_before_read: undefined } },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 9 } },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 22 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_lock: 12 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_save_before_read: -1 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_save_before_read: 14 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_save_before_read: '2' } },
 		{ reviewed_effects: { ...source.reviewed_effects, distinct: 7 } },
-		{ reviewed_effects: { ...source.reviewed_effects, distinct: 21 } },
 		{ reviewed_effects: { ...source.reviewed_effects, distinct: 207, may_lock: 207 } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_initialize: false } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_lock: -1 } },
@@ -1002,6 +1035,53 @@ describe('THERE business catalog', () => {
 		en: { cases: 12, samples: 72, top1: 10, top3: 12, p95_ms: 1.263 },
 		ja: { cases: 12, samples: 72, top1: 9, top3: 12, p95_ms: 0.799 }
 	};
+
+	const workflowCheck = { ...roleCheck, scope: 'isolated_workflows', top1: 26, top3: 31 };
+	const workflowLanguages = {
+		zh: { ...byLanguage.zh, top1: 8, top3: 10 },
+		en: { ...byLanguage.en, top1: 9, top3: 10 },
+		ja: { ...byLanguage.ja, top1: 9, top3: 11 }
+	};
+
+	it('keeps independent workflow outcomes and languages separate from role regression', async () => {
+		const report = {
+			...overview,
+			role_validation: roleCheck,
+			workflow_validation: workflowCheck,
+			search_languages: { role_validation: byLanguage, workflow_validation: workflowLanguages }
+		};
+		setup(report);
+		expect(await getOfficeCatalog('test-session')).toEqual(report);
+	});
+
+	it.each([
+		{ scope: 'isolated_roles' },
+		{ cases: 216, samples: 216 },
+		{ cases: 45, samples: 270 },
+		{ top3: 37 },
+		{ version: '586' },
+		{ question: 'private' }
+	])('rejects an inconsistent new workflow metric', async (patch) => {
+		setup({ ...overview, workflow_validation: { ...workflowCheck, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		byLanguage,
+		{ ...workflowLanguages, ja: { ...workflowLanguages.ja, cases: 72, samples: 72 } },
+		{ zh: workflowLanguages.zh, en: workflowLanguages.en }
+	])('rejects a mixed, inflated, or incomplete workflow language group', async (group) => {
+		setup({
+			...overview, role_validation: roleCheck, workflow_validation: workflowCheck,
+			search_languages: { role_validation: byLanguage, workflow_validation: group }
+		});
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('rejects orphaned workflow languages when only the role metric is available', async () => {
+		setup({ ...overview, role_validation: roleCheck, search_languages: { workflow_validation: workflowLanguages } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
 
 	it('accepts a matching trilingual report with the original question denominator', async () => {
 		setup({ ...overview, role_validation: roleCheck, search_languages: { role_validation: byLanguage } });

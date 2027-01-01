@@ -24,14 +24,29 @@ _SLOTS = BoundedSemaphore(_CAPACITY)
 @asynccontextmanager
 async def maintenance(app):
     """Own only a registered, enabled status lifecycle. The catalog works without it."""
+    _caller_active()
     state = app.state
     source = getattr(state, 'office_source', None)
+    if source is None or getattr(source, '_status_maintained', False):
+        yield
+        return
+    # Claim the source before the first await. A nested lifecycle must not
+    # invalidate the outer registration or close its worker during start.
+    source._status_maintained = True
+    try:
+        async with _maintain_source(state, source):
+            yield
+    finally:
+        source._status_maintained = False
+
+
+@asynccontextmanager
+async def _maintain_source(state, source):
     registry = getattr(state, 'office_operations_registry', None)
     # When a managed owner was requested, a failed start or an ambiguous
     # registration must not silently select a direct request callback.
-    if source is not None:
-        source.status_registration = None if registry is None else False
-    if source is None or registry is None or getattr(state, 'office_operations', None) is not None:
+    source.status_registration = None if registry is None else False
+    if registry is None or getattr(state, 'office_operations', None) is not None:
         yield
         return
     try:
@@ -46,10 +61,17 @@ async def maintenance(app):
     cleanup_due = True
     try:
         with suppress(Exception):
-            async with asyncio.timeout(4):
+            async with asyncio.timeout(4) as timer:
                 ready = await registry.start()
+            # A provider can finish after the deadline before the loop runs its
+            # timeout callback, or absorb cancellation during cleanup.
+            _caller_active()
             if (
                 ready is True
+                and registry.attached() is True
+                and not timer.expired()
+                and asyncio.get_running_loop().time() < timer.when()
+                and getattr(source, 'status_registration', None) is False
                 and getattr(state, 'office_source', None) is source
                 and getattr(state, 'office_operations_registry', None) is registry
                 and getattr(state, 'office_operations', None) is None
@@ -62,9 +84,10 @@ async def maintenance(app):
                 async with asyncio.timeout(1):
                     await registry.close()
                 cleanup_due = False
+        _caller_active()
         yield
     finally:
-        if bound:
+        if bound and getattr(source, 'status_registration', None) is registry:
             source.status_registration = False
         if bound and getattr(state, 'office_operations', None) is registry:
             state.office_operations = None
@@ -72,6 +95,7 @@ async def maintenance(app):
             with suppress(Exception):
                 async with asyncio.timeout(1):
                     await registry.close()
+            _caller_active()
 
 
 async def _read(provider, subject, *, isolated=False):

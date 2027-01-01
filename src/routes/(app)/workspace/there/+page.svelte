@@ -151,11 +151,13 @@
 	let selectedUrlKnowledge = '';
 	const intents = new Map<string, { signature: string; key: string }>();
 	let officeAccess = false;
+	let currentOfficeLogin: (() => boolean) | undefined;
 	let navigationAccess = false;
 	let officeProbe: AbortController | undefined;
 	let workspaceMounted = false;
 
 	function hideOfficeCatalog() {
+		currentOfficeLogin = undefined;
 		officeAccess = false;
 		if (section === 'office') selectSection('knowledge');
 	}
@@ -197,7 +199,10 @@
 					if (current()) navigationAccess = available;
 				} else if (role === 'admin') {
 					await getOfficeCatalog(token, controller.signal);
-					if (current()) officeAccess = true;
+					if (current()) {
+						currentOfficeLogin = current;
+						officeAccess = true;
+					}
 				}
 			} catch (error) {
 				if (!current()) return;
@@ -232,8 +237,15 @@
 		signal: AbortSignal,
 		system?: OfficePortfolioSystem
 	) {
-		const name = system ? `office-${system}-${action}` : `office-${action}`;
-		return writeIntent(name, [$user?.id, generation], async (key) => {
+		const subject = $user?.id;
+		if (!subject || $user?.role !== 'admin' || !currentOfficeLogin?.() || signal.aborted) {
+			return Promise.reject(new ThereRequestError(401, 'Catalog unavailable'));
+		}
+		// Another administrator may use the same component before the first
+		// one can confirm an uncertain update. Keep their keys independent.
+		// Store no credentials or results. Every attempt rechecks authority.
+		const name = 'office-' + JSON.stringify([subject, system ?? 'finance', action]);
+		return writeIntent(name, generation, async (key) => {
 			try {
 				return await updateOfficeCatalog(localStorage.token, action, generation, key, signal, system);
 			} catch (error) {

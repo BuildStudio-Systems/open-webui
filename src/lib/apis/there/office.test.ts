@@ -523,6 +523,41 @@ describe('Bounded catalog reads and writes', () => {
 		}
 	);
 
+	it.each([
+		['parent', 200],
+		['parent', 422],
+		['timeout', 200],
+		['timeout', 422]
+	] as const)('discards the late body after %s cancellation (HTTP %i)', async (cause, status) => {
+		vi.useFakeTimers();
+		const parent = new AbortController();
+		const payload = status === 200 ? { status: 'applied' } : { detail: 'catalog_update_failed' };
+		const body = vi.fn(async () => {
+			// Even a reader ignoring cancellation can finish parsing JSON.
+			if (cause === 'parent') parent.abort();
+			else vi.advanceTimersByTime(30000);
+			return payload;
+		});
+		const send = vi.fn().mockResolvedValue({ ok: status === 200, status, json: body });
+		vi.stubGlobal('fetch', send);
+		await expect(
+			updateOfficeCatalog('test', 'sync', 8, 'original', parent.signal)
+		).rejects.toMatchObject({ name: 'AbortError' });
+		expect(body).toHaveBeenCalledOnce();
+		expect(send).toHaveBeenCalledOnce();
+		expect(parent.signal.aborted).toBe(cause === 'parent');
+		expect(vi.getTimerCount()).toBe(0);
+
+		// Only a fresh, explicit retry may confirm the original failure.
+		const retry = setup({ detail: 'catalog_update_failed' }, 422);
+		await expect(updateOfficeCatalog('test', 'sync', 8, 'original')).rejects.toMatchObject({
+			status: 422, catalogUpdateFailed: true
+		});
+		expect(retry).toHaveBeenCalledOnce();
+		expect(retry.mock.calls[0][1].headers.get('Idempotency-Key')).toBe('original');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('never sends a write from a closed page', async () => {
 		const parent = new AbortController();
 		parent.abort();
@@ -1705,6 +1740,9 @@ describe('THERE business catalog', () => {
 
 	it.each([
 		[422, 'catalog_update_failed', true],
+		[422, { message: 'catalog_update_failed' }, false],
+		[422, [{ msg: 'catalog_update_failed' }], false],
+		[422, { detail: { code: 'catalog_update_failed' } }, false],
 		[422, 'invalid_field', false],
 		[503, 'catalog_update_failed', false]
 	] as const)(

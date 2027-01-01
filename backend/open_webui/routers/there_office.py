@@ -664,7 +664,10 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
 async def change(request, user, form, request_id, action, system=SYSTEM):
     try:
         async with get_async_db() as db:
-            await authorized(request, user, db, action, system=system)
+            try:
+                await authorized(request, user, db, action, system=system)
+            finally:
+                index.check_cancellation()
             source = request.app.state.office_source
 
             async def check():
@@ -765,6 +768,9 @@ async def check_due(source, *, app=None):
             pass
         except Exception:
             log.warning('Office catalog sync deferred')
+        # Even if a grant callback consumed cancellation and denied the
+        # request, do not start another system or enter the sleep loop.
+        index.check_cancellation()
 
 
 async def synchronize(app, source):
@@ -779,9 +785,13 @@ async def register_catalog(app, root, stack):
     from integrations.knowledge_catalog.source import FinanceSource
 
     owner = getattr(app.state, 'office_attest', None)
+    retired = False
 
     def release_current():
-        if source is not getattr(app.state, 'office_source', None) or getattr(source, 'release_owner', None) is not owner:
+        if (
+            retired or source is not getattr(app.state, 'office_source', None)
+            or getattr(source, 'release_owner', None) is not owner
+        ):
             raise ValueError('detached release reader')
         return owner is getattr(app.state, 'office_attest', None)
 
@@ -793,21 +803,45 @@ async def register_catalog(app, root, stack):
 
     source = FinanceSource(root, attest=attest if callable(owner) else None)
     source.release_owner = owner
+    # Block late direct adapters while awaiting the withdrawal listener.
+    source.linked_provider = None
     app.state.office_source = source
     directory = getattr(app.state, 'office_directory', None)
     managed = None
+
+    def detach():
+        nonlocal retired
+        if retired:
+            return
+        retired = True
+        if managed is not None and getattr(app.state, 'office_binding', None) is managed:
+            app.state.office_binding = None
+        if getattr(app.state, 'office_source', None) is source:
+            app.state.office_source = None
+            app.state.office_automatic = False
+
+    stack.callback(detach)
+
     registration = getattr(app.state, 'office_registration', None)
     external = directory
     if registration is not None:
         from integrations.finance.office_locator.withdrawals import managed_directory
 
         directory = await stack.enter_async_context(managed_directory(app.state, registration, owner))
+        # The first callback covers a failed listener entry. This one runs
+        # before listener shutdown if a later startup step raises or is cancelled.
+        stack.callback(detach)
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+        if getattr(app.state, 'office_source', None) is not source:
+            return source, detach
         if directory is None:
             log.warning('Office locator disabled because withdrawal feed was not established')
 
     def registered():
         return (
-            getattr(app.state, 'office_directory', None) is external
+            not retired
+            and getattr(app.state, 'office_directory', None) is external
             and getattr(app.state, 'office_registration', None) is registration
             and getattr(app.state, 'office_binding', None) is managed
             and getattr(app.state, 'office_source', None) is source
@@ -830,35 +864,51 @@ async def register_catalog(app, root, stack):
     # Freeze the absence of a directory too. Late registration cannot
     # substitute a request-only resolver for the two owner checks.
     source.linked_provider = managed
-    return managed
+    return source, detach
 
 
 @asynccontextmanager
 async def catalog_lifespan(app):
-    root = os.environ.get('THERE_OFFICE_CATALOG_ROOT')
-    task = None
-    managed = None
-    app.state.office_source = None
-    app.state.office_automatic = False
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+    state = app.state
+    if getattr(state, '_office_lifespan', False):
+        raise RuntimeError('Office catalog already has an owner')
     async with AsyncExitStack() as stack:
-        if root:
-            managed = await register_catalog(app, root, stack)
-            if os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1':
-                app.state.office_automatic = True
-                task = asyncio.create_task(synchronize(app, app.state.office_source))
+        state._office_lifespan = True
+        stack.callback(setattr, state, '_office_lifespan', False)
+        state.office_source = None
+        state.office_automatic = False
+        root = os.environ.get('THERE_OFFICE_CATALOG_ROOT')
+        if not root:
+            yield
+            return
+
+        source, detach = await register_catalog(app, root, stack)
+        if getattr(state, 'office_source', None) is not source:
+            yield
+            return
+        async with office_status.maintenance(app):
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            task = None
+            if (
+                getattr(state, 'office_source', None) is source
+                and os.environ.get('THERE_OFFICE_AUTO_SYNC') == '1'
+            ):
+                state.office_automatic = True
+                task = asyncio.create_task(synchronize(app, source))
 
                 def stopped(_task):
-                    app.state.office_automatic = False
+                    if getattr(state, 'office_source', None) is source:
+                        state.office_automatic = False
 
                 task.add_done_callback(stopped)
-        try:
-            async with office_status.maintenance(app):
+            try:
                 yield
-        finally:
-            if managed is not None and getattr(app.state, 'office_binding', None) is managed:
-                app.state.office_binding = None
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            app.state.office_source = None
-            app.state.office_automatic = False
+            finally:
+                # Retire before awaiting worker or listener shutdown.
+                detach()
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)

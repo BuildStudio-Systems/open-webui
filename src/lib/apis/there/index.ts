@@ -131,15 +131,17 @@ const detailMessage = (detail: unknown): string | null => {
 const intentHeaders = (key: string) => ({ 'Idempotency-Key': key });
 
 export class ThereRequestError extends Error {
+	readonly catalogUpdateFailed: boolean;
+
 	constructor(
 		public readonly status: number,
-		message: string
+		message: string,
+		detail: unknown = message
 	) {
 		super(message);
-	}
-
-	get catalogUpdateFailed() {
-		return this.status === 422 && this.message === 'catalog_update_failed';
+		// Only the router's literal failure code confirms an update. A
+		// formatted validation message can contain identical display text.
+		this.catalogUpdateFailed = status === 422 && detail === 'catalog_update_failed';
 	}
 }
 
@@ -165,7 +167,7 @@ const request = async <T>(token: string, path: string, init: RequestInit = {}): 
 				: response.status === 403
 					? '当前账号没有执行此操作的权限。'
 					: `请求未完成（${response.status}），请稍后重试。`);
-		throw new ThereRequestError(response.status, message);
+		throw new ThereRequestError(response.status, message, detail);
 	}
 	return response.status === 204 ? (undefined as T) : response.json();
 };
@@ -1065,6 +1067,11 @@ async function catalogRequest<T>(token: string, path: string, init: RequestInit)
 		const result = await request<T>(token, path, { ...init, signal: controller.signal });
 		controller.signal.throwIfAborted();
 		return result;
+	} catch (error) {
+		// The response body may settle after a timeout or account switch.
+		// A late 422 cannot retire an intent that still needs confirmation.
+		controller.signal.throwIfAborted();
+		throw error;
 	} finally {
 		clearTimeout(timer);
 		parent?.removeEventListener('abort', cancel);

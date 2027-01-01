@@ -36,6 +36,16 @@ class RecordedFailure(SourceFailure):
     pass
 
 
+class _ReadAborted(SourceFailure):
+    """Independent reader cancellation is inconclusive. Do not schedule a retry."""
+
+
+class _ReadTimeout(TimeoutError):
+    def __init__(self, slot):
+        super().__init__('source_read_timeout')
+        self.slot = slot
+
+
 class NotDue(Exception):
     pass
 
@@ -94,6 +104,13 @@ async def metadata(source, *, portfolio=False):
     return task.result()
 
 
+def check_cancellation():
+    # A callback can catch CancelledError and return a normal value. Respect
+    # a still-pending cancellation before accepting any such result.
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+
+
 async def _load_source(system, load):
     """Bound lock occupancy without treating cancellation as a source failure.
 
@@ -105,22 +122,33 @@ async def _load_source(system, load):
     loop = asyncio.get_running_loop()
     key = (loop, system)
     pending = _reads.get(key)
-    if pending is not None and not pending.done():
+    if pending is not None and not pending.task.done():
+        # The thread can outlive a cancelled request or a revoked grant.
+        # A retry while it drains must not consume an unrecorded key.
+        if not pending.recorded_timeout:
+            raise _ReadAborted('source_read_draining')
         raise TimeoutError('source_read_busy')
 
     def finished(task):
-        if _reads.get(key) is task:
+        if _reads.get(key) is slot:
             del _reads[key]
         if not task.cancelled():
             task.exception()  # Observe abandoned failures without logging source details.
 
     deadline = loop.time() + SOURCE_READ_SECONDS
     task = loop.create_task(load(), context=Context())
-    _reads[key] = task
+    slot = SimpleNamespace(task=task, recorded_timeout=False)
+    _reads[key] = slot
     task.add_done_callback(finished, context=Context())
     done, _ = await asyncio.wait({task}, timeout=SOURCE_READ_SECONDS)
+    check_cancellation()
+    # asyncio.wait does not propagate child cancellation to its caller.
+    # Discard even a value or error returned after the child caught it.
+    # A separately cancelled read must not kill the multi-source worker.
+    if task.cancelled() or task.cancelling():
+        raise _ReadAborted('source_read_cancelled')
     if not done or loop.time() >= deadline:
-        raise TimeoutError('source_read_timeout')
+        raise _ReadTimeout(slot)
     return task.result()
 
 
@@ -804,6 +832,14 @@ async def _verify_replay(db, system, expected, prior):
     await verify_documents(db, result, lock=True)
 
 
+async def _confirm(check):
+    check_cancellation()
+    try:
+        await check()
+    finally:
+        check_cancellation()
+
+
 async def _claim(db, condition, actor, request_id, operation, system, expected, automatic, check):
     if automatic and db.get_bind().dialect.name == 'postgresql':
         # A competing manual writer must not stall the remaining systems in this pass.
@@ -824,9 +860,9 @@ async def _claim(db, condition, actor, request_id, operation, system, expected, 
             try:
                 await _verify_replay(db, system, expected, prior)
             except SourceFailure:
-                await check()
+                await _confirm(check)
                 raise
-        await check()
+        await _confirm(check)
         if not matches:
             raise Conflict()
         _check_receipt_time(prior)
@@ -869,6 +905,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
     if automatic:
         condition &= (head.c.next_check <= now) & head.c.paused.is_(False)
     try:
+        check_cancellation()
         if not await _claim(db, condition, actor, request_id, operation, system, expected, automatic, check):
             return 'duplicate'
         current = await state(db, system)
@@ -885,11 +922,18 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
         )
         db.add(audit)
         await db.flush()
+        timed_out = None
         try:
+            check_cancellation()
             source = await _load_source(system, load)
             async with db.begin_nested():
                 generation = await _prepare(db, system, source, current, action == 'rollback', history)
+        except _ReadAborted:
+            await _confirm(check)
+            raise
         except (SourceFailure, OSError, ValueError) as exc:
+            if isinstance(exc, _ReadTimeout):
+                timed_out = exc.slot
             failures = current.failures + 1
             retry = int(time.time()) + min(3600, 30 * (2 ** min(failures - 1, 7)))
             audit.state = 'failed'
@@ -924,10 +968,14 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
         audit.updated_at = int(time.time())
         if audit.state == 'succeeded' and generation != expected:
             await _publish(db, system, generation, audit)
-        await check()
+        await _confirm(check)
         _check_receipt_time(audit)
         failure_code = audit.error_code
         await db.commit()
+        # Preserve ordinary timeout backoff only for a committed failure.
+        # A completed read may already have been replaced by a new task.
+        if timed_out is not None:
+            timed_out.recorded_timeout = True
         if failure_code:
             raise RecordedFailure(failure_code)
         return 'applied' if generation != expected else 'unchanged'

@@ -383,9 +383,14 @@ export type OfficeCatalog = {
 		cases: 55;
 		samples: 330;
 	};
-	search_languages?: Partial<Record<'validation' | 'role_validation' | 'workflow_validation', LanguageResults>>;
+	search_languages?: Partial<Record<'validation' | 'role_validation' | 'workflow_validation' | 'holdout_validation', LanguageResults>>;
 	role_validation?: OfficeSearchMetrics & {
 		scope: 'isolated_roles';
+		cases: 36;
+		samples: 216;
+	};
+	holdout_validation?: OfficeSearchMetrics & {
+		scope: 'isolated_holdout';
 		cases: 36;
 		samples: 216;
 	};
@@ -440,12 +445,13 @@ const validRetrieval = (result: OfficeCatalog['retrieval'], version: string) =>
 		validSearchMetrics(result, version) &&
 		result.cases === 55 &&
 		result.samples === 330 &&
-		result.top3 <= result.samples);
+		result.top3 <= result.samples &&
+		Object.keys(result).length === 9);
 
 const validScopedValidation = (
-	result: OfficeCatalog['role_validation'] | OfficeCatalog['workflow_validation'],
+	result: OfficeCatalog['role_validation'] | OfficeCatalog['workflow_validation'] | OfficeCatalog['holdout_validation'],
 	version: string,
-	scope: 'isolated_roles' | 'isolated_workflows'
+	scope: 'isolated_roles' | 'isolated_workflows' | 'isolated_holdout'
 ) =>
 	result === undefined ||
 	(result?.scope === scope &&
@@ -472,7 +478,7 @@ const validSearchLanguages = (catalog: OfficeCatalog) => {
 	if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.keys(groups).length)
 		return false;
 	return Object.keys(groups).every((name) => {
-		if (name !== 'validation' && name !== 'role_validation' && name !== 'workflow_validation') return false;
+		if (name !== 'validation' && name !== 'role_validation' && name !== 'workflow_validation' && name !== 'holdout_validation') return false;
 		const overall = catalog[name];
 		const group = groups[name];
 		if (!overall || !group || typeof group !== 'object' || Object.keys(group).length !== 3)
@@ -932,6 +938,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validValidation(result.validation, result.source_catalog.version) ||
 		!validScopedValidation(result.role_validation, result.source_catalog.version, 'isolated_roles') ||
 		!validScopedValidation(result.workflow_validation, result.source_catalog.version, 'isolated_workflows') ||
+		!validScopedValidation(result.holdout_validation, result.source_catalog.version, 'isolated_holdout') ||
 		!validSearchLanguages(result) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||

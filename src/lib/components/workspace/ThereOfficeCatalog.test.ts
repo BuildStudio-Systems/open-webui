@@ -130,20 +130,22 @@ describe('Office catalog refresh lifecycle', () => {
 		expect(translations[explanation]).toBeTruthy();
 	});
 
-	it.each(['en-US', 'ja-JP', 'zh-CN'])('distinguishes workflow questions from role regression in %s', (language) => {
+	it.each(['en-US', 'ja-JP', 'zh-CN'])('distinguishes independent workflow results from both regression groups in %s', (language) => {
 		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
 		const labels = [
-			'New workflow questions',
-			'Finance {{version}} · New scenarios across six tasks, with separate accountant and platform administrator permissions. Tested locally in isolation. These results grant no access.',
+			'Workflow regression',
+			'Independent workflow test',
+			'Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.',
+			'Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.',
 			'Uses existing regression questions.'
 		];
 		for (const label of labels) {
 			expect(source).toContain(`$i18n.t('${label}'`);
 			expect(translations[label]).toBeTruthy();
 		}
-		expect(source).toContain("data-office-metric={workflows ? 'workflows' : roles ? 'roles'");
+		expect(source).toContain("data-office-metric={holdout ? 'holdout' : workflows ? 'workflows' : roles ? 'roles'");
 		expect(source).toContain('validation ? metric.cases : metric.samples');
-		expect(source).toContain("workflows ? 'workflow_validation' : roles ? 'role_validation'");
+		expect(source).toContain("holdout ? 'holdout_validation' : workflows ? 'workflow_validation' : roles ? 'role_validation'");
 	});
 
 	it('recovers from a transient read error without submitting a write', async () => {

@@ -1036,6 +1036,35 @@ describe('THERE business catalog', () => {
 		ja: { cases: 12, samples: 72, top1: 9, top3: 12, p95_ms: 0.799 }
 	};
 
+	const holdoutCheck = { ...roleCheck, scope: 'isolated_holdout' };
+	it('accepts independent questions as a distinct scoped set', async () => {
+		const report = { ...overview, holdout_validation: holdoutCheck, search_languages: { holdout_validation: byLanguage } };
+		setup(report);
+		expect(await getOfficeCatalog('test-session')).toEqual(report);
+	});
+
+	it.each([
+		{ scope: 'isolated_workflows' },
+		{ scope: 'isolated_roles' },
+		{ cases: 216, samples: 216 },
+		{ top1: 36 },
+		{ version: '586' },
+		{ query: 'fixture' }
+	])('rejects an inconsistent independent set', async (patch) => {
+		setup({ ...overview, holdout_validation: { ...holdoutCheck, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('rejects an independent language split missing its own summary', async () => {
+		setup({ ...overview, role_validation: roleCheck, search_languages: { holdout_validation: byLanguage } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('refuses extra fields on the fixed benchmark too', async () => {
+		setup({ ...overview, retrieval: { ...retrieval, query: 'fixture' } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	const workflowCheck = { ...roleCheck, scope: 'isolated_workflows', top1: 26, top3: 31 };
 	const workflowLanguages = {
 		zh: { ...byLanguage.zh, top1: 8, top3: 10 },
@@ -1043,7 +1072,7 @@ describe('THERE business catalog', () => {
 		ja: { ...byLanguage.ja, top1: 9, top3: 11 }
 	};
 
-	it('keeps independent workflow outcomes and languages separate from role regression', async () => {
+	it('keeps workflow regression and languages separate from role regression', async () => {
 		const report = {
 			...overview,
 			role_validation: roleCheck,
@@ -1061,7 +1090,7 @@ describe('THERE business catalog', () => {
 		{ top3: 37 },
 		{ version: '586' },
 		{ question: 'private' }
-	])('rejects an inconsistent new workflow metric', async (patch) => {
+	])('rejects an inconsistent workflow regression metric', async (patch) => {
 		setup({ ...overview, workflow_validation: { ...workflowCheck, ...patch } });
 		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
 	});

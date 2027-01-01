@@ -858,23 +858,26 @@
 				</div>
 			{/if}
 		</article>
-		{#each [snapshot.retrieval, snapshot.validation, snapshot.role_validation, snapshot.workflow_validation] as metric}
+		{#each [snapshot.retrieval, snapshot.validation, snapshot.role_validation, snapshot.workflow_validation, snapshot.holdout_validation] as metric}
 			{#if metric}
 				{@const roles = metric.scope === 'isolated_roles'}
 				{@const workflows = metric.scope === 'isolated_workflows'}
+				{@const holdout = metric.scope === 'isolated_holdout'}
 				{@const validation = metric.scope !== 'isolated_fixture'}
 				{@const denominator = number.format(validation ? metric.cases : metric.samples)}
 				{@const split = validation
-					? snapshot.search_languages?.[workflows ? 'workflow_validation' : roles ? 'role_validation' : 'validation']
+					? snapshot.search_languages?.[holdout ? 'holdout_validation' : workflows ? 'workflow_validation' : roles ? 'role_validation' : 'validation']
 					: undefined}
 				<section
-					data-office-metric={workflows ? 'workflows' : roles ? 'roles' : validation ? 'validation' : 'regression'}
+					data-office-metric={holdout ? 'holdout' : workflows ? 'workflows' : roles ? 'roles' : validation ? 'validation' : 'regression'}
 					class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
 				>
 					<header class="flex flex-wrap items-center justify-between gap-2">
 						<h3 class="text-base font-semibold">
-							{#if workflows}
-								{$i18n.t('New workflow questions')}
+							{#if holdout}
+								{$i18n.t('Independent workflow test')}
+							{:else if workflows}
+								{$i18n.t('Workflow regression')}
 							{:else if roles}
 								{$i18n.t('Search by role')}
 							{:else if validation}
@@ -887,8 +890,12 @@
 					</header>
 					<p class={secondary}>
 						{#if validation}
-							{#if workflows}
-								{$i18n.t('Finance {{version}} · New scenarios across six tasks, with separate accountant and platform administrator permissions. Tested locally in isolation. These results grant no access.', {
+							{#if holdout}
+								{$i18n.t('Finance {{version}} · Independently written questions for the same six workflows, tested locally after ranking was fixed. No live access was granted.', {
+									version: metric.version
+								})}
+							{:else if workflows}
+								{$i18n.t('Finance {{version}} · Six workflows with simulated accountant and platform administrator permissions. These questions were used to improve search.', {
 									version: metric.version
 								})}
 							{:else if roles}

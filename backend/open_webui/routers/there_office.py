@@ -5,7 +5,10 @@ import hashlib
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import Context
+from threading import BoundedSemaphore
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -25,6 +28,9 @@ from sqlalchemy.exc import SQLAlchemyError
 log = logging.getLogger(__name__)
 SYSTEM = 'finance'
 AUTOMATIC = 'service:there-office-sync'
+PROOF_READ_SECONDS = 1.5
+_PROOF_READERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix='office-release')
+_PROOF_SLOTS = BoundedSemaphore(2)
 
 
 class ChangeForm(BaseModel):
@@ -86,9 +92,20 @@ def login_reference(provider, proof):
     return hashlib.sha256(('there.office.login.v1\0' + provider + '\0' + proof).encode()).hexdigest()
 
 
+def session_time(request):
+    # Never let an intermediate clock regression extend this request's lease.
+    # Wall-clock readings are local to this request, not shared across users.
+    now = time.time()
+    previous = getattr(request.state, 'office_checked_at', now)
+    if type(now) not in (int, float) or not 0 < previous <= now < 2**53:
+        reject(403)
+    request.state.office_checked_at = now
+    return now
+
+
 def remember_session(request, identity, deadline):
     # Short-lived request state only. Never persist the token or identity in the response.
-    if type(deadline) is not int or not time.time() < deadline < 2**53:
+    if type(deadline) is not int or not session_time(request) < deadline < 2**53:
         reject(403)
     current = (identity, deadline)
     if getattr(request.state, 'office_session', current) != current:
@@ -99,7 +116,7 @@ def remember_session(request, identity, deadline):
 
 def check_deadline(request):
     end = request.state.office_session[1]
-    if time.time() >= end:
+    if session_time(request) >= end:
         reject(403)
     return end
 
@@ -122,6 +139,7 @@ async def systems_session(request, user, token):
 
 
 async def current_user(request, user):
+    session_time(request)
     if not getattr(request.app.state, 'office_source', None):
         reject(404)
     bearer = request.headers.get('authorization', '')
@@ -149,7 +167,7 @@ async def current_user(request, user):
         if (
             type(claims) is not dict or type(claims.get('jti')) is not str or not claims['jti']
             or type(claims.get('iat')) is not int or type(claims.get('exp')) is not int
-            or not claims['iat'] <= time.time() < claims['exp']
+            or not claims['iat'] <= session_time(request) < claims['exp']
         ):
             reject(403)
         live = await get_verified_user_by_token(token, redis)
@@ -281,7 +299,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
                 await asyncio.to_thread(deployment)
                 final = await finalize(deployment)
             check_deadline(request)
-            if time.time() >= min(final, native.deadline):
+            if session_time(request) >= min(final, native.deadline):
                 reject(503)
             if not native.valid():
                 reject(403)
@@ -345,7 +363,7 @@ def project_optional(projection, rights, reviewed, rechecked, automatic, now):
     # Keep each nine-field score compatible with a previously loaded client.
     projection.pop('search_languages', None)
     breakdown = {}
-    for name in ('validation', 'role_validation', 'workflow_validation'):
+    for name in ('validation', 'role_validation', 'workflow_validation', 'holdout_validation'):
         metric = projection.get(name)
         if metric and 'languages' in metric:
             breakdown[name] = metric.pop('languages')
@@ -363,6 +381,24 @@ async def automation_grants(request, db):
     if getattr(request.app.state, 'office_automatic', False) is True:
         return await grants(db, AUTOMATIC, lock=True)
     return set()
+
+
+async def confirm_deployment(recheck):
+    # This metadata-only callback runs while the delivery transaction holds
+    # locks. Never queue it behind a stalled owner or reuse a late result.
+    if not _PROOF_SLOTS.acquire(blocking=False):
+        reject(503)
+    try:
+        future = _PROOF_READERS.submit(Context().run, recheck)
+    except BaseException:
+        _PROOF_SLOTS.release()
+        raise
+    future.add_done_callback(lambda _: _PROOF_SLOTS.release())
+    try:
+        async with asyncio.timeout(PROOF_READ_SECONDS):
+            await asyncio.wrap_future(future)
+    except TimeoutError:
+        reject(503)
 
 
 @router.get('/catalog')
@@ -385,7 +421,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             if office_status.GRANT in initial:
                 check_ops = await office_status.prepare(request, user)
             rights = initial & await authorized(request, user, db, lock=True)
-            now = int(time.time())
+            now = int(session_time(request))
             automatic = await automation_grants(request, db)
             audit_ops = check_ops and office_status.GRANT in rights
             if audit_ops:
@@ -393,8 +429,6 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             record_read(db, user.id, SYSTEM, 'office.catalog.read', now)
             await db.commit()
             rechecked = await check_ops() if audit_ops else None
-            if recheck_deployment:
-                await asyncio.to_thread(recheck_deployment)
             # The audit commit releases every row lock. Only observe index
             # generations in the delivery transaction (heads before grants).
             # A concurrent restore may have removed links or paused a worker.
@@ -404,7 +438,11 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             reviewed = await office_portfolio.prepare(db, source) if extra in rights else []
             rights &= await authorized(request, user, db, lock=True)
             automatic &= await automation_grants(request, db)
-            now = int(time.time())
+            # A release may be withdrawn during the last login or index wait.
+            # Keep the same two owner reads. The last one must follow both.
+            if recheck_deployment:
+                await confirm_deployment(recheck_deployment)
+            now = int(session_time(request))
             if source is not getattr(request.app.state, 'office_source', None):
                 reject(403)
             index.schedule(details, ('finance.sync', 'write') in automatic, now)

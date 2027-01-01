@@ -638,6 +638,16 @@ async def _prepare(db, system, source, current, rollback, history=None):
     return generation
 
 
+def _check_receipt_time(receipt):
+    # The offline checkpoint rejects even an unbound no-op or failure with
+    # impossible timing. Never commit or acknowledge such an operation.
+    if (
+        type(receipt.created_at) is not int or type(receipt.updated_at) is not int
+        or not 0 < receipt.created_at <= receipt.updated_at <= min(int(time.time()), 253402300799)
+    ):
+        raise SourceFailure('unconfirmed_operation')
+
+
 async def _claim(db, condition, actor, request_id, operation, scope, automatic, check):
     if automatic and db.get_bind().dialect.name == 'postgresql':
         # A competing manual writer must not stall the remaining systems in this pass.
@@ -655,6 +665,7 @@ async def _claim(db, condition, actor, request_id, operation, scope, automatic, 
         await check()
         if prior.action != operation or prior.resource_id != scope:
             raise Conflict()
+        _check_receipt_time(prior)
         if prior.state == 'failed' and prior.error_code in {'source_unavailable', 'source_timeout'}:
             raise RecordedFailure('previous_failure')
         if prior.state != 'succeeded' or prior.error_code is not None:
@@ -682,6 +693,11 @@ async def _scheduled_history(db, system, current):
 async def change(db, *, system, action, expected, request_id, actor, load, check, automatic=False):
     """The head, immutable version, documents and audit share the same DB commit."""
     if action not in {'sync', 'rollback'} or (automatic and action != 'sync'):
+        raise Conflict()
+    # A rollback needs both the current and a previous edition, even when
+    # the source is offline. A failure here would pause valid sync work and
+    # leave an impossible rollback in the recovery journal.
+    if action == 'rollback' and expected < 2:
         raise Conflict()
     operation = 'office.catalog.' + action
     scope = f'{system}:{expected}'
@@ -746,6 +762,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
         if audit.state == 'succeeded' and generation != expected:
             await _publish(db, system, generation, audit)
         await check()
+        _check_receipt_time(audit)
         failure_code = audit.error_code
         await db.commit()
         if failure_code:

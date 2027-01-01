@@ -423,7 +423,7 @@ async def load_edition(source, system):
     return await asyncio.to_thread(office_portfolio.load, system)
 
 
-def project_optional(projection, rights, reviewed, rechecked, automatic, now):
+def project_optional(projection, rights, reviewed, rechecked, automatic, now, login_left):
     # A cached inventory must never provide either optional projection.
     projection.pop('reviewed_systems', None)
     projection.pop('operations', None)
@@ -439,7 +439,7 @@ def project_optional(projection, rights, reviewed, rechecked, automatic, now):
     if office_portfolio.INVENTORY in rights and reviewed:
         projection['reviewed_systems'] = office_portfolio.project(reviewed, rights, automatic, now)
     if office_status.GRANT in rights and rechecked:
-        summary = office_status.project(rechecked)
+        summary = office_status.project(rechecked, login_left=login_left)
         if summary:
             projection['operations'] = summary
 
@@ -544,6 +544,13 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             if recheck_deployment and projection.get('source_deployment_status') == 'source_version_confirmed':
                 await confirm_deployment(recheck_deployment)
                 await session_after_proof(request, user)
+            # A managed asset or recovery owner can withdraw independently
+            # while the index, Web grants and deployment proof are checked.
+            # Keep the same audited sample and reject changes in either direction.
+            if office_status.GRANT in rights and office_status.needs_delivery_check(rechecked):
+                check_deadline(request)
+                rechecked = await check_ops()
+                await session_after_proof(request, user)
             if db.get_bind().dialect.name == 'sqlite':
                 rights, automatic, reviewed = await sqlite_delivery(user, rights, automatic, details, reviewed)
             if getattr(request.app.state, 'office_automatic', False) is not True:
@@ -564,7 +571,8 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                 projection.update(source_deployment_status='unavailable', source_verified_at=None)
                 projection.pop('source_valid_for_ms', None)
             check_deadline(request)
-            project_optional(projection, rights, reviewed, rechecked, automatic, now)
+            login_left = request.state.office_session[1] - request.state.office_clock[1]
+            project_optional(projection, rights, reviewed, rechecked, automatic, now, login_left)
             permissions = {
                 'sync': not details.get('publication_unverified') and ('finance.sync', 'write') in rights,
                 'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,

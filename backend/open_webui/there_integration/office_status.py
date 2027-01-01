@@ -27,6 +27,10 @@ async def maintenance(app):
     state = app.state
     source = getattr(state, 'office_source', None)
     registry = getattr(state, 'office_operations_registry', None)
+    # When a managed owner was requested, a failed start or an ambiguous
+    # registration must not silently select a direct request callback.
+    if source is not None:
+        source.status_registration = None if registry is None else False
     if source is None or registry is None or getattr(state, 'office_operations', None) is not None:
         yield
         return
@@ -50,6 +54,7 @@ async def maintenance(app):
                 and getattr(state, 'office_operations_registry', None) is registry
                 and getattr(state, 'office_operations', None) is None
             ):
+                source.status_registration = registry
                 state.office_operations = registry
                 bound = True
         if not bound:
@@ -59,6 +64,8 @@ async def maintenance(app):
                 cleanup_due = False
         yield
     finally:
+        if bound:
+            source.status_registration = False
         if bound and getattr(state, 'office_operations', None) is registry:
             state.office_operations = None
         if cleanup_due:
@@ -67,13 +74,14 @@ async def maintenance(app):
                     await registry.close()
 
 
-async def _read(provider, subject):
+async def _read(provider, subject, *, isolated=False):
     # Avoid queuing requests or exhausting the shared Web worker pool if the
     # authority stalls. Cancellation cannot stop a synchronous call in flight.
     if not _SLOTS.acquire(blocking=False):
         return None
     try:
-        future = _READERS.submit(contextvars.copy_context().run, provider.read, subject)
+        context = contextvars.Context() if isolated else contextvars.copy_context()
+        future = _READERS.submit(context.run, provider.read, subject)
     except BaseException:
         _SLOTS.release()
         raise
@@ -162,12 +170,39 @@ async def prepare(request, user):
         from integrations.operations.management_status import OperationsStatus
         from integrations.operations.status_registry import StatusRegistry
 
+        source = getattr(request.app.state, 'office_source', None)
+        managed = type(resolver) is StatusRegistry
+        registration = resolver if managed else None
+        if managed:
+            from integrations.finance.office_locator.web_binding import WebLogin
+
+            identity, deadline = request.state.office_session
+            login = WebLogin(*identity, deadline)
+            if login.id != subject or login.role != 'admin' or not login.valid(time.time()):
+                return None
+
+        async def resolve():
+            if managed:
+                return await resolver(login)
+            return await resolver(request, user)
+
+        async def read(provider):
+            if managed:
+                return await _read(provider, subject, isolated=True)
+            return await _read(provider, subject)
+
         def registered():
             return (
                 resolver is getattr(request.app.state, 'office_operations', None)
+                and source is getattr(request.app.state, 'office_source', None)
+                and getattr(source, 'status_registration', None) is registration
+                and getattr(request.app.state, 'office_operations_registry', None) is registration
                 and (
-                    type(resolver) is not StatusRegistry
-                    or resolver is getattr(request.app.state, 'office_operations_registry', None)
+                    not managed or (
+                        resolver.attached()
+                        and request.state.office_session == (identity, deadline)
+                        and login.valid(time.time())
+                    )
                 )
                 and user.id == subject
                 and user.role == 'admin'
@@ -177,18 +212,23 @@ async def prepare(request, user):
             return None
 
         lease = _StatusLease()
+        if managed:
+            lease.end = login.expires_at
         async with lease.timeout() as timer:
-            provider = await resolver(request, user)
+            provider = await resolve()
             lease.check(timer)
             if type(provider) is not OperationsStatus or not registered():
                 return None
             generation = provider.generation()
 
             def still_current():
-                return registered() and provider.generation() is generation
+                return (
+                    registered() and provider.generation() is generation
+                    and (not managed or resolver.current(login, provider))
+                )
 
             lease.check(timer)
-            first = lease.accept(await _read(provider, subject), timer)
+            first = lease.accept(await read(provider), timer)
             if not still_current():
                 return None
             lease.check(timer)
@@ -203,16 +243,16 @@ async def prepare(request, user):
                 if not still_current():
                     return None
                 lease.check(timer)
-                selected = await resolver(request, user)
+                selected = await resolve()
                 lease.check(timer)
                 if selected is not provider or not still_current():
                     return None
                 lease.check(timer)
-                second = lease.accept(await _read(provider, subject), timer)
+                second = lease.accept(await read(provider), timer)
                 if first != second or not still_current():
                     return None
                 lease.check(timer)
-                return first, lease, still_current
+                return first, lease, still_current, managed
         except Exception:
             _caller_active()
             return None
@@ -220,14 +260,20 @@ async def prepare(request, user):
     return recheck
 
 
-def project(rechecked):
+def needs_delivery_check(rechecked):
+    return rechecked is not None and rechecked[3]
+
+
+def project(rechecked, *, login_left=None):
     if rechecked is None:
         return None
-    values, lease, still_current = rechecked
+    values, lease, still_current, _ = rechecked
     try:
         if not still_current():
             return None
         remaining = lease.remaining_ms()
+        if login_left is not None:
+            remaining = min(remaining, int(login_left * 1000))
     except Exception:
         _caller_active()
         return None

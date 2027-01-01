@@ -416,6 +416,36 @@ async def confirm_deployment(recheck):
         reject(503)
 
 
+async def sqlite_delivery(user, rights, automatic, details, reviewed):
+    # SQLite ignores FOR SHARE. Use one new read snapshot after all remote
+    # waits. Keep it only for local reads, with no external calls or writes.
+    async with get_async_db() as latest:
+        connection = await latest.connection()
+        if not await connection.run_sync(lambda c: c.connection.driver_connection.in_transaction):
+            await connection.exec_driver_sql('BEGIN')
+        rights &= await grants(latest, user.id)
+        if ('finance.inventory', 'read') not in rights:
+            reject(403)
+        if automatic:
+            automatic &= await grants(latest, AUTOMATIC)
+        if not index.matches_head(await index.state(latest, SYSTEM), details):
+            reject(503)
+        visible = []
+        if office_portfolio.INVENTORY in rights:
+            for row, observation in reviewed:
+                if observation is not None:
+                    try:
+                        head = await index.state(latest, row['system'])
+                        same = index.matches_head(head, observation[1])
+                    except index.SourceFailure:
+                        same = False
+                    if not same:
+                        row = {k: v for k, v in row.items() if k != 'historical_links'}
+                        observation = None
+                visible.append((row, observation))
+        return rights, automatic, visible
+
+
 @router.get('/catalog')
 async def catalog(request: Request, user=Depends(get_verified_user)):
     try:
@@ -455,10 +485,19 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             reviewed = await office_portfolio.prepare(db, source) if extra in rights else []
             rights &= await authorized(request, user, db, lock=True)
             automatic &= await automation_grants(request, db)
-            # A release may be withdrawn during the last login or index wait.
-            # Keep the same two owner reads. The last one must follow both.
-            if recheck_deployment:
+            # The last proof follows the index and login waits. When an owner
+            # could have been called, also fence logout during that proof.
+            if recheck_deployment and projection.get('source_deployment_status') == 'source_version_confirmed':
                 await confirm_deployment(recheck_deployment)
+                try:
+                    async with asyncio.timeout(PROOF_READ_SECONDS):
+                        await current_user(request, user)
+                except TimeoutError:
+                    reject(503)
+            if db.get_bind().dialect.name == 'sqlite':
+                rights, automatic, reviewed = await sqlite_delivery(user, rights, automatic, details, reviewed)
+            if getattr(request.app.state, 'office_automatic', False) is not True:
+                automatic = set()
             now = int(session_time(request))
             if source is not getattr(request.app.state, 'office_source', None):
                 reject(403)

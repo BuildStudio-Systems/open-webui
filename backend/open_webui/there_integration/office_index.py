@@ -414,6 +414,16 @@ async def _last_update(db, system, current, version):
     return None
 
 
+def matches_head(current, details):
+    # Compare the persisted schedule before schedule() hides disabled deadlines.
+    return (
+        current.generation == details['generation']
+        and current.failures == details['failures']
+        and current.next_check == details['next_check']
+        and current.paused == details['paused']
+    )
+
+
 async def describe(db, source, *, offline=False):
     if db.get_bind().dialect.name != 'sqlite':
         return await _describe_once(db, source, offline=offline)
@@ -423,12 +433,7 @@ async def describe(db, source, *, offline=False):
     for _ in range(2):
         rollback, details = await _describe_once(db, source, offline=offline)
         current = await state(db, source.system)
-        if (
-            current.generation == details['generation']
-            and current.failures == details['failures']
-            and current.next_check == details['next_check']
-            and current.paused == details['paused']
-        ):
+        if matches_head(current, details):
             return rollback, details
     raise SourceFailure('catalog_head_changed')
 
@@ -672,6 +677,46 @@ def _check_receipt_time(receipt):
         raise SourceFailure('unconfirmed_operation')
 
 
+async def _verify_replay(db, system, expected, prior):
+    """Check a successful retry against its local result without reloading any source."""
+    current = await state(db, system, lock=True)
+    if expected > current.generation:
+        raise SourceFailure('unconfirmed_operation')
+    link = (await db.execute(
+        sa.select(publications.c.system, publications.c.generation)
+        .where(publications.c.operation_id == prior.id)
+        .with_for_update(read=True)
+    )).one_or_none()
+    rollback = prior.action == 'office.catalog.rollback'
+    if link is not None and (link.system != system or link.generation != expected + 1):
+        raise SourceFailure('unconfirmed_operation')
+    base = await snapshot(db, system, expected, lock=True)
+    if link is None:
+        # A no-change sync has no publication. It still requires a verified
+        # base. A later generation must carry its own intact publication.
+        if rollback or base is None or prior.updated_at < base.updated_at:
+            raise SourceFailure('unconfirmed_operation')
+        result = base
+        if expected < current.generation:
+            following = await snapshot(db, system, expected + 1, lock=True)
+            if prior.updated_at > following.updated_at:
+                raise SourceFailure('unconfirmed_operation')
+    else:
+        if link.generation > current.generation:
+            raise SourceFailure('unconfirmed_operation')
+        result = await snapshot(db, system, link.generation, lock=True, operation_id=prior.id)
+        if (
+            result.delta != difference(base.manifest if base else {}, result.manifest)
+            or (base and result.digest == base.digest)
+        ):
+            raise SourceFailure('invalid_difference')
+        if rollback:
+            target = await snapshot(db, system, expected - 1, lock=True)
+            if target.digest != result.digest or not same_release(target, base):
+                raise SourceFailure('invalid_rollback_pair')
+    await verify_documents(db, result, lock=True)
+
+
 async def _claim(db, condition, actor, request_id, operation, system, expected, automatic, check):
     if automatic and db.get_bind().dialect.name == 'postgresql':
         # A competing manual writer must not stall the remaining systems in this pass.
@@ -687,12 +732,10 @@ async def _claim(db, condition, actor, request_id, operation, system, expected, 
     ).scalar_one_or_none()
     if prior:
         matches = prior.action == operation and prior.resource_id == f'{system}:{expected}'
-        # Every successful rollback publishes the next generation. Check the
-        # exact operation binding before the final authority check. An unchanged
-        # sync can legitimately lack a publication.
-        if matches and operation == 'office.catalog.rollback' and prior.state == 'succeeded':
+        # Keep a failed replay validation behind the same final authority check.
+        if matches and prior.state == 'succeeded':
             try:
-                await snapshot(db, system, expected + 1, operation_id=prior.id)
+                await _verify_replay(db, system, expected, prior)
             except SourceFailure:
                 await check()
                 raise

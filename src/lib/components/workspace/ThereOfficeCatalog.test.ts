@@ -119,6 +119,17 @@ describe('Office catalog refresh lifecycle', () => {
 		expect(compile(source, { filename, generate: 'client' }).js.code).toContain('refresh');
 	});
 
+	it.each(['en-US', 'ja-JP', 'zh-CN'])('distinguishes guide coverage from permission in %s', (language) => {
+		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
+		const label = 'Pages with trilingual guidance';
+		const note = 'Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.';
+		expect(source).toContain('source.reviewed_navigation - source.reviewed_guides');
+		expect(source).toContain(`$i18n.t('${note}'`);
+		expect(source).toContain(`$i18n.t('${label}')`);
+		expect(translations[label]).toBeTruthy();
+		expect(translations[note]).toContain('{{remaining}}');
+	});
+
 	it.each(['en-US', 'ja-JP', 'zh-CN'])('labels potentially saving paths separately in %s', (language) => {
 		const label = 'May save price list changes before reading';
 		const explanation =

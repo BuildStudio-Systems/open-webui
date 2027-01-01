@@ -909,6 +909,16 @@ describe('THERE business catalog', () => {
 	};
 	const reviewed = { ...source, reviewed_held_relations: 279, review_coverage: detail };
 
+	it.each([0, 28, 65])('accepts %i reviewed guides linked to policy pages', async (reviewed_guides) => {
+		setup({ ...overview, source_catalog: { ...reviewed, reviewed_guides } });
+		expect((await getOfficeCatalog('test-session')).source_catalog.reviewed_guides).toBe(reviewed_guides);
+	});
+
+	it.each([66, 72, -1, 1.2, null, true, '28'])('refuses invalid guide coverage %#', async (reviewed_guides) => {
+		setup({ ...overview, source_catalog: { ...reviewed, reviewed_guides } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	it('keeps linked roots separate from local policy and held Web records', async () => {
 		setup({ ...overview, source_catalog: reviewed });
 		const result = await getOfficeCatalog('test-session');
@@ -945,6 +955,7 @@ describe('THERE business catalog', () => {
 		{ held: 1139 },
 		{ navigation_candidates: 91 },
 		{ reviewed_navigation: 73 },
+		{ reviewed_guides: 1 },
 		{ reviewed_navigation: null },
 		{ reviewed_navigation: false },
 		{ reviewed_effects: undefined },
@@ -1013,6 +1024,7 @@ describe('THERE business catalog', () => {
 		{ held: 50 },
 		{ navigation_candidates: 1 },
 		{ reviewed_navigation: 1 },
+		{ reviewed_guides: 0 },
 		{ executable: 1 },
 		{ reviewed_held_relations: 1 },
 		{ reviewed_effects: source.reviewed_effects },

@@ -3511,6 +3511,8 @@
   "Non-navigation records on hold": "Non-navigation records on hold",
   "Review coverage by channel": "Review coverage by channel",
   "Root pages with reviewed links": "Root pages with reviewed links",
+  "Pages with trilingual guidance": "Pages with trilingual guidance",
+  "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.": "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.",
   "Also covered by local policy": "Also covered by local policy",
   "Records still missing a link": "Records still missing a link",
   "GET requests within the API total": "GET requests within the API total",

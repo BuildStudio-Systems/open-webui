@@ -674,7 +674,22 @@
 							<dt class={secondary}>{$i18n.t('Also covered by local policy')}</dt>
 							<dd class="tabular-nums">{coverage.linked_in_policy}</dd>
 						</div>
+						{#if source.reviewed_guides !== undefined && source.reviewed_navigation !== undefined}
+							<div class="flex justify-between gap-3" data-office-guides>
+								<dt>{$i18n.t('Pages with trilingual guidance')}</dt>
+								<dd class="shrink-0 tabular-nums">
+									{number.format(source.reviewed_guides)} / {number.format(source.reviewed_navigation)}
+								</dd>
+							</div>
+						{/if}
 					</dl>
+					{#if source.reviewed_guides !== undefined && source.reviewed_navigation !== undefined}
+						<p class="{secondary} mt-1">
+							{$i18n.t('Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.', {
+								remaining: number.format(source.reviewed_navigation - source.reviewed_guides)
+							})}
+						</p>
+					{/if}
 					<h4 class="mt-3 text-sm font-medium">{$i18n.t('Records still missing a link')}</h4>
 					<dl class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
 						{#each Object.entries(channels) as [key, label]}

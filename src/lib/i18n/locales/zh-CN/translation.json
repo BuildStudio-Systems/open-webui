@@ -3523,6 +3523,8 @@
   "Non-navigation records on hold": "暂不开放的非导航记录",
   "Review coverage by channel": "分渠道核对进度",
   "Root pages with reviewed links": "已核对接口关联的根页面",
+  "Pages with trilingual guidance": "已有三语指引的页面",
+  "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.": "定位策略内还有 {{remaining}} 个页面缺少指引。查看指引需要单独授权。",
   "Also covered by local policy": "其中纳入本地定位策略的页面",
   "Records still missing a link": "尚未核对关联的记录",
   "GET requests within the API total": "其中 GET 接口",

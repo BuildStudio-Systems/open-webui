@@ -3499,6 +3499,8 @@
   "Non-navigation records on hold": "保留中のナビゲーション対象外レコード",
   "Review coverage by channel": "種類別の照合状況",
   "Root pages with reviewed links": "関連を照合したルートページ",
+  "Pages with trilingual guidance": "3 言語の案内があるページ",
+  "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.": "対象のうち {{remaining}} ページは案内が未整備です。案内の閲覧には別途権限が必要です。",
   "Also covered by local policy": "うちローカル検索ポリシーの対象",
   "Records still missing a link": "関連が未確認のレコード",
   "GET requests within the API total": "うち GET リクエスト",

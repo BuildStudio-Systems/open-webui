@@ -95,6 +95,10 @@ class _RecoveryRead:
         until = min(self.timer.when(), tick + remaining)
         if now < self.last or self.timer.expired() or self.loop.time() >= until:
             raise index.SourceFailure('inactive_recovery_window')
+        # A reader might return normally after intercepting caller
+        # cancellation. Never issue another read or accept a late receipt.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
         if until < self.timer.when():
             self.timer.reschedule(until)
         self.last = now

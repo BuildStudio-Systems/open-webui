@@ -105,6 +105,53 @@ def _validate(data, now):
     return value
 
 
+def _caller_active():
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+
+
+class _StatusLease:
+    """Never extend evidence lifetime over the audit commit or final Web checks."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.last = 0
+        self.offset = float('inf')
+        self.end = float('inf')
+
+    def check(self, timer=None):
+        _caller_active()
+        tick = self.loop.time()
+        now = time.time()
+        if not _timestamp(now) or now < self.last:
+            raise ValueError('invalid_status_clock')
+        if timer is not None and (timer.expired() or tick >= timer.when()):
+            raise TimeoutError
+        self.last = now
+        # Use the earliest conversion from wall time to loop time. A paused
+        # clock cannot renew a grant. A forward step can only shorten it.
+        self.offset = min(self.offset, tick - now)
+        if now >= self.end or tick >= self.offset + self.end:
+            raise TimeoutError
+        return now
+
+    def timeout(self):
+        self.check()
+        return asyncio.timeout_at(min(self.loop.time() + 1.5, self.offset + self.end))
+
+    def accept(self, data, timer):
+        values = _validate(data, self.check(timer))
+        if values is None:
+            raise ValueError('invalid_status_evidence')
+        self.end = min(self.end, values.pop('expires_at'))
+        self.check(timer)
+        return values
+
+    def remaining_ms(self):
+        now = self.check()
+        return int(min(self.end - now, self.offset + self.end - self.loop.time()) * 1000)
+
+
 async def prepare(request, user):
     """Read a host-prepared summary only. No scans, refresh, or repair on a Web request."""
     resolver = getattr(request.app.state, 'office_operations', None)
@@ -129,56 +176,45 @@ async def prepare(request, user):
         if not registered():
             return None
 
-        async with asyncio.timeout(1.5):
-            resolving = time.time()
+        lease = _StatusLease()
+        async with lease.timeout() as timer:
             provider = await resolver(request, user)
-            resolved = time.time()
-            if type(provider) is not OperationsStatus or not registered() or resolved < resolving:
+            lease.check(timer)
+            if type(provider) is not OperationsStatus or not registered():
                 return None
             generation = provider.generation()
 
             def still_current():
                 return registered() and provider.generation() is generation
 
-            data = await _read(provider, subject)
+            lease.check(timer)
+            first = lease.accept(await _read(provider, subject), timer)
             if not still_current():
                 return None
-        started = time.time()
-        first = _validate(data, started)
-        if first is None or started < resolved:
-            return None
-        initial_end = first.pop('expires_at')
+            lease.check(timer)
     except Exception:
+        _caller_active()
         return None
 
-    return _confirmation(request, user, subject, resolver, provider, still_current, first, initial_end, started)
-
-
-def _confirmation(request, user, subject, resolver, provider, still_current, first, initial_end, started):
     async def recheck():
         # Keep the exact registration, evidence and earliest expiry across the audit commit.
         try:
-            async with asyncio.timeout(1.5):
-                resolving = time.time()
-                if not started <= resolving < initial_end or not still_current():
+            async with lease.timeout() as timer:
+                if not still_current():
                     return None
-                if await resolver(request, user) is not provider:
+                lease.check(timer)
+                selected = await resolver(request, user)
+                lease.check(timer)
+                if selected is not provider or not still_current():
                     return None
-                # A resolver can outlive a registration or its evidence lease.
-                # Do not spend a bounded reader slot on a retired sample.
-                resolved = time.time()
-                if not resolving <= resolved < initial_end or not still_current():
+                lease.check(timer)
+                second = lease.accept(await _read(provider, subject), timer)
+                if first != second or not still_current():
                     return None
-                current = await _read(provider, subject)
-            finished = time.time()
-            second = _validate(current, finished)
-            if second is None or not resolved <= finished < initial_end or not still_current():
-                return None
-            deadline = min(initial_end, second.pop('expires_at'))
-            if first != second:
-                return None
-            return first, finished, deadline, still_current
+                lease.check(timer)
+                return first, lease, still_current
         except Exception:
+            _caller_active()
             return None
 
     return recheck
@@ -187,11 +223,14 @@ def _confirmation(request, user, subject, resolver, provider, still_current, fir
 def project(rechecked):
     if rechecked is None:
         return None
-    values, finished, deadline, still_current = rechecked
-    if not still_current():
+    values, lease, still_current = rechecked
+    try:
+        if not still_current():
+            return None
+        remaining = lease.remaining_ms()
+    except Exception:
+        _caller_active()
         return None
-    now = time.time()
-    remaining = int((deadline - now) * 1000)
-    if not finished <= now or not 0 < remaining <= 30000:
+    if not 0 < remaining <= 30000:
         return None
     return {**values, 'valid_for_ms': remaining}

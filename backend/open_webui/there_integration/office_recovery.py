@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 
 import sqlalchemy as sa
@@ -71,8 +72,45 @@ def _authorize(window):
         or window.expires_at - window.issued_at > MAX_LIFETIME
     ):
         raise index.SourceFailure('invalid_recovery_window')
-    if not window.issued_at <= time.time() < window.expires_at:
+    now = time.time()
+    if type(now) not in (int, float) or not window.issued_at <= now < window.expires_at:
         raise index.SourceFailure('inactive_recovery_window')
+    return now
+
+
+class _RecoveryRead:
+    """One owner window across the original snapshot, pool waits and fresh transaction."""
+
+    def __init__(self, window):
+        self.window = window
+        self.loop = asyncio.get_running_loop()
+        start = self.loop.time()
+        self.last = _authorize(window)
+        self.timer = asyncio.timeout_at(start + (window.expires_at - self.last))
+
+    def check(self):
+        tick = self.loop.time()
+        now = _authorize(self.window)
+        remaining = self.window.expires_at - now
+        until = min(self.timer.when(), tick + remaining)
+        if now < self.last or self.timer.expired() or self.loop.time() >= until:
+            raise index.SourceFailure('inactive_recovery_window')
+        if until < self.timer.when():
+            self.timer.reschedule(until)
+        self.last = now
+        return until
+
+    @asynccontextmanager
+    async def active(self):
+        try:
+            async with self.timer:
+                self.check()
+                yield
+                self.check()
+        except TimeoutError:
+            if not self.timer.expired():
+                raise
+            raise index.SourceFailure('inactive_recovery_window') from None
 
 
 async def cluster_id(db):
@@ -125,41 +163,63 @@ def _include(stream, kind, row):
     stream.update(b'\n')
 
 
-async def _history(db, stream, heads):
+@asynccontextmanager
+async def _scan(db, statement, run, count=100):
+    """Check buffered rows too. A full batch can complete without yielding to the event loop."""
+    run.check()
+    rows = await db.stream(statement)
+
+    async def checked():
+        run.check()
+        async for row in rows.yield_per(count):
+            run.check()
+            yield row
+            run.check()
+
+    try:
+        yield checked()
+    finally:
+        await rows.close()
+    run.check()
+
+
+async def _history(db, stream, heads, run):
     table = index.editions
     generations = dict.fromkeys(SYSTEMS, 0)
     previous = {}
     releases = dict.fromkeys(SYSTEMS)
-    rows = await db.stream(sa.select(table).order_by(table.c.system, table.c.generation))
-    async for row in rows.yield_per(20):
-        index.validate(row)
-        name = row.system
-        if (
-            name not in generations
-            or type(row.generation) is not int
-            or row.generation != generations[name] + 1
-            or row.delta != index.difference(previous.get(name, {}), row.manifest)
-        ):
-            raise index.SourceFailure('inconsistent_catalog_history')
-        await index.verify_documents(db, row)
-        generations[name] = row.generation
-        releases[name] = dict(version=row.version, revision=row.revision, registry=row.registry, digest=row.digest)
-        previous[name] = row.manifest
-        _include(stream, 'edition', row)
+    query = sa.select(table).order_by(table.c.system, table.c.generation)
+    async with _scan(db, query, run, 20) as rows:
+        async for row in rows:
+            index.validate(row)
+            name = row.system
+            if (
+                name not in generations
+                or type(row.generation) is not int
+                or row.generation != generations[name] + 1
+                or row.delta != index.difference(previous.get(name, {}), row.manifest)
+            ):
+                raise index.SourceFailure('inconsistent_catalog_history')
+            await index.verify_documents(db, row)
+            generations[name] = row.generation
+            releases[name] = dict(version=row.version, revision=row.revision, registry=row.registry, digest=row.digest)
+            previous[name] = row.manifest
+            _include(stream, 'edition', row)
     if generations != heads:
         raise index.SourceFailure('inconsistent_catalog_heads')
     return releases
 
 
-async def _documents(db, stream):
+async def _documents(db, stream, run):
     table = index.documents
-    rows = await db.stream(sa.select(table).order_by(table.c.system, table.c.item, table.c.digest))
     count = 0
-    async for row in rows.yield_per(100):
-        if row.system not in SYSTEMS or type(row.payload) is not str or index.fingerprint(row.payload) != row.digest:
-            raise index.SourceFailure('invalid_catalog_document')
-        _include(stream, 'document', row)
-        count += 1
+    query = sa.select(table).order_by(table.c.system, table.c.item, table.c.digest)
+    async with _scan(db, query, run, 100) as rows:
+        async for row in rows:
+            if row.system not in SYSTEMS or type(row.payload) is not str or index.fingerprint(row.payload) != row.digest:
+                raise index.SourceFailure('invalid_catalog_document')
+            _include(stream, 'document', row)
+            count += 1
     return count
 
 
@@ -213,7 +273,7 @@ async def _require_rollback_history(db, table):
         raise index.SourceFailure('invalid_catalog_operation')
 
 
-async def _publications(db, stream, heads):
+async def _publications(db, stream, heads, run):
     # Join by the exact operation, never by timestamp. Stream the history
     # in key order and check that neither side has extra or missing rows.
     links = index.publications.c
@@ -224,9 +284,8 @@ async def _publications(db, stream, heads):
         links.system == editions.system, links.generation == editions.generation,
     ).order_by(links.system, links.generation)
     seen = dict.fromkeys(SYSTEMS, 0)
-    rows = await db.stream(query)
-    try:
-        async for row in rows.yield_per(100):
+    async with _scan(db, query, run) as rows:
+        async for row in rows:
             if row.system not in seen or row.generation != seen[row.system] + 1:
                 raise index.SourceFailure('invalid_catalog_operation')
             edition = Publication(row.system, row.generation, row.digest, row.published_at)
@@ -236,53 +295,61 @@ async def _publications(db, stream, heads):
                 raise index.SourceFailure('invalid_catalog_operation') from None
             seen[row.system] += 1
             _include(stream, 'publication', (row.system, row.generation, row.operation_id, row.proof))
-    finally:
-        await rows.close()
     count = sum(heads.values())
     if seen != heads or await db.scalar(sa.select(sa.func.count()).select_from(index.publications)) != count:
         raise index.SourceFailure('invalid_catalog_operation')
     return count
 
 
-async def _receipts(db, stream, heads):
+async def _receipts(db, stream, heads, run):
     table = ThereOperation.__table__
-    rows = await db.stream(sa.select(table).where(table.c.action.like('office.%')).order_by(table.c.id))
     receipts = 0
-    async for row in rows.yield_per(100):
-        if not _valid_operation(row, heads):
-            raise index.SourceFailure('invalid_catalog_operation')
-        _include(stream, 'operation', row)
-        receipts += 1
+    query = sa.select(table).where(table.c.action.like('office.%')).order_by(table.c.id)
+    async with _scan(db, query, run, 100) as rows:
+        async for row in rows:
+            if not _valid_operation(row, heads):
+                raise index.SourceFailure('invalid_catalog_operation')
+            _include(stream, 'operation', row)
+            receipts += 1
     await _require_rollback_history(db, table)
     events = 0
-    rows = await db.stream(sa.select(audit).order_by(audit.c.id))
-    async for row in rows.yield_per(100):
-        if (
-            type(row.generation) is not int
-            or not 0 < row.generation <= heads['finance']
-            or hashlib.sha256(_encode(row.event)).hexdigest() != row.event_sha256
-        ):
-            raise index.SourceFailure('invalid_catalog_audit')
-        _include(stream, 'event', row)
-        events += 1
+    query = sa.select(audit).order_by(audit.c.id)
+    async with _scan(db, query, run, 100) as rows:
+        async for row in rows:
+            if (
+                type(row.generation) is not int
+                or not 0 < row.generation <= heads['finance']
+                or hashlib.sha256(_encode(row.event)).hexdigest() != row.event_sha256
+            ):
+                raise index.SourceFailure('invalid_catalog_audit')
+            _include(stream, 'event', row)
+            events += 1
     return receipts, events
 
 
-async def _checkpoint(db, window, *, restored):
+async def _checkpoint(db, run, *, restored):
     """Use a dedicated clean session on a quiesced source or isolated restored copy."""
     if db.in_transaction() or db.get_bind().dialect.name != 'postgresql':
         raise index.SourceFailure('dedicated_postgresql_session_required')
-    _authorize(window)
+    window = run.window
+    run.check()
     stream = hashlib.sha256(FORMAT.encode() + b'\n')
     async with db.begin():
+        run.check()
         await db.execute(sa.text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+        run.check()
         if await cluster_id(db) != (window.target_cluster if restored else window.source_cluster):
             raise index.SourceFailure('wrong_recovery_cluster')
         # The two clusters must also agree on the logical database and schema.
-        scope = (await _scope(db), await _relations(db))
+        run.check()
+        database = await _scope(db)
+        run.check()
+        scope = (database, await _relations(db))
+        run.check()
         _include(stream, 'scope', scope[0])
         if restored:
             await _require_ungranted(db)
+        run.check()
         rows = (await db.execute(sa.select(index.head).order_by(index.head.c.system).limit(6))).all()
         if tuple(row.system for row in rows) != SYSTEMS:
             raise index.SourceFailure('unexpected_catalog_heads')
@@ -296,16 +363,21 @@ async def _checkpoint(db, window, *, restored):
                 or (row.retry_at is not None and type(row.retry_at) is not int)
             ):
                 raise index.SourceFailure('invalid_head')
+            run.check()
             await index.state(db, row.system)
             heads[row.system] = row.generation
             _include(stream, 'head', row)
-        releases = await _history(db, stream, heads)
+        run.check()
+        releases = await _history(db, stream, heads, run)
+        run.check()
         if hashlib.sha256(_encode([FORMAT, heads, releases])).hexdigest() != window.release_sha256:
             raise index.SourceFailure('unexpected_recovery_release')
-        documents = await _documents(db, stream)
-        receipts, events = await _receipts(db, stream, heads)
-        publications = await _publications(db, stream, heads)
-    _authorize(window)
+        documents = await _documents(db, stream, run)
+        run.check()
+        receipts, events = await _receipts(db, stream, heads, run)
+        run.check()
+        publications = await _publications(db, stream, heads, run)
+    run.check()
     context = asdict(window)
     del context['public_key']
     return scope, _encode(
@@ -325,24 +397,26 @@ async def _checkpoint(db, window, *, restored):
 
 async def checkpoint(db, window):
     """Submit the canonical bytes for owner review, detached signing and external digest storage."""
-    _, payload = await _checkpoint(db, window, restored=False)
+    run = _RecoveryRead(window)
+    async with run.active():
+        _, payload = await _checkpoint(db, run, restored=False)
     return payload
 
 
-async def _confirm_custody(confirm, window, expected_sha256, started):
+async def _confirm_custody(confirm, run, expected_sha256):
     """The independent custodian must still hold the exact approved copy and isolation lease."""
-    _authorize(window)
+    limit = run.check()
     if not callable(confirm):
         raise index.SourceFailure('missing_recovery_custody')
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 2
+    deadline = min(limit, run.loop.time() + 2)
     try:
-        async with asyncio.timeout_at(deadline):
-            confirmed = await confirm(window, expected_sha256)
+        async with asyncio.timeout_at(deadline) as wait:
+            confirmed = await confirm(run.window, expected_sha256)
     except Exception:
+        run.check()
         raise index.SourceFailure('unavailable_recovery_custody') from None
-    _authorize(window)
-    if confirmed is not True or loop.time() >= deadline or time.time() < started:
+    run.check()
+    if confirmed is not True or wait.expired() or run.loop.time() >= deadline:
         raise index.SourceFailure('unconfirmed_recovery_custody')
 
 
@@ -353,7 +427,7 @@ async def verify_copy(db, payload, signature, *, window, expected_sha256, confir
     reject duplicate/extra fields, non-finite numbers, and bool/int/float substitution.
     A pass is point-in-time evidence only. No authorization is issued or persisted.
     """
-    _authorize(window)
+    run = _RecoveryRead(window)
     if (
         type(payload) is not bytes
         or not 0 < len(payload) <= MAX_BYTES
@@ -367,20 +441,30 @@ async def verify_copy(db, payload, signature, *, window, expected_sha256, confir
         Ed25519PublicKey.from_public_bytes(window.public_key).verify(signature, payload)
     except (ValueError, InvalidSignature):
         raise index.SourceFailure('invalid_recovery_signature') from None
-    started = time.time()
-    await _confirm_custody(confirm_custody, window, expected_sha256, started)
-    scope, actual = await _checkpoint(db, window, restored=True)
-    if actual != payload:
-        raise index.SourceFailure('catalog_copy_mismatch')
+    async with run.active():
+        await _confirm_custody(confirm_custody, run, expected_sha256)
+        scope, actual = await _checkpoint(db, run, restored=True)
+        if actual != payload:
+            raise index.SourceFailure('catalog_copy_mismatch')
+        await _confirm_custody(confirm_custody, run, expected_sha256)
+        await _verify_target(db, run, scope)
+        await _confirm_custody(confirm_custody, run, expected_sha256)
+    return True
+
+
+async def _verify_target(db, run, scope):
     # The previous snapshot cannot see a grant added while scanning documents.
     # Use a fresh transaction and repeat the target check after pool checkout.
-    await _confirm_custody(confirm_custody, window, expected_sha256, started)
     async with db.begin():
+        run.check()
         await db.execute(sa.text('SET TRANSACTION READ ONLY'))
-        if await cluster_id(db) != window.target_cluster:
+        run.check()
+        if await cluster_id(db) != run.window.target_cluster:
             raise index.SourceFailure('wrong_recovery_cluster')
-        if (await _scope(db), await _relations(db)) != scope:
+        run.check()
+        database = await _scope(db)
+        run.check()
+        if (database, await _relations(db)) != scope:
             raise index.SourceFailure('recovery_scope_changed')
+        run.check()
         await _require_ungranted(db)
-    await _confirm_custody(confirm_custody, window, expected_sha256, started)
-    return True

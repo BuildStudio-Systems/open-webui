@@ -66,8 +66,11 @@ class DatabaseAudit:
         return {'audit_ref': reference, 'event_sha256': digest, 'stored_at': stored, 'durable': True}
 
 
-async def locate(source, native, query, connect, check, finalize, *, read_proof):
+async def locate(source, native, query, connect, check, finalize, *, read_proof, initial_rights):
     """A request reference is resolved by the trusted host, never by model arguments."""
+    from integrations.finance.office_locator.authority import AuthorityRejected, record_local_audit
+    from integrations.knowledge_catalog.finance_guides import prepare
+
     edition = await asyncio.to_thread(source.load)
     deployment = source.deployment_check(edition)
     await read_proof(deployment)
@@ -76,10 +79,11 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof)
     recorder = DatabaseAudit(connect, generation)
     locator = source.locator(edition, recorder)
     expires = 0
-    recheck = None
+    recheck = decision_hash = None
 
     def confirm(session, keys):
-        nonlocal expires, recheck
+        nonlocal expires, recheck, decision_hash
+        decision_hash = hashlib.sha256(session.decision_ref.encode()).hexdigest()
         expires = min(
             session.expires, session.received_at + 30, session.catalog_verified_at + 300,
             session.catalog_received_at + 300,
@@ -93,17 +97,35 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof)
         native.request,
         confirm_release=confirm,
     )
+    # Commit an intent receipt before taking delivery locks. The guide
+    # covers only the already released Finance pages. It never authorizes
+    # a second lookup, a new grant, or a traversal of the API graph.
+    pending = prepare(edition, result['hits'], initial_rights)
+    if pending:
+        now = time.time()
+        event = {
+            'schema_version': 1, 'event': 'finance_guide_prepared', 'status': 'prepared',
+            'at': now, 'version': edition.version, 'catalog_digest': edition.registry,
+            'decision_ref_sha256': decision_hash, 'hits': list(pending),
+        }
+        try:
+            await asyncio.to_thread(record_local_audit, recorder, event, now)
+        except AuthorityRejected:
+            raise index.SourceFailure('guide_audit_unavailable') from None
     async with connect() as db:
         keys = tuple(hit['id'] for hit in result['hits'])
         if generation != await active(db, edition, lock=True, keys=keys):
             raise index.SourceFailure('index_changed')
-        await check(db)
+        rights = await check(db)
         if keys and not callable(recheck):
             return {'status': 'denied', 'hits': []}
         # Recheck the one existing receipt after the deployment and identity
         # waits, while the exact grant, edition and selected rows remain locked.
         await read_proof(deployment)
-        web_deadline = await finalize(deployment, recheck if keys else None)
+        web_deadline, final_rights = await finalize(
+            deployment, recheck if keys else None, unlocked=db.get_bind().dialect.name == 'sqlite',
+        )
+        rights &= final_rights
     if not native.valid():
         return {'status': 'denied', 'hits': []}
     deadline = min(native.deadline, web_deadline)
@@ -114,5 +136,10 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof)
         remaining = int((deadline - time.time()) * 1000)
         if remaining < 1:
             raise index.SourceFailure('expired_session')
+        if pending:
+            for hit in result['hits']:
+                key = hit['id']
+                if key in pending and ('finance.guide.' + hit['entry'][2:], 'read') in rights:
+                    hit['guide'] = pending[key]
         result['valid_for_ms'] = min(remaining, 30000)
     return result

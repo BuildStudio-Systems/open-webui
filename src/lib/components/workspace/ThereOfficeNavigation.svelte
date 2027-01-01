@@ -156,6 +156,11 @@
 					<div class="min-w-0 break-words">
 						<p class="font-medium">{hit.labels[language]}</p>
 						<code class="select-all break-all text-gray-500 dark:text-gray-400">{hit.entry}</code>
+						{#if hit.guide}
+							<p data-office-guide class="mt-1 max-w-prose text-sm leading-relaxed text-gray-600 dark:text-gray-300">
+								{hit.guide[language]}
+							</p>
+						{/if}
 					</div>
 					<button
 						type="button"

@@ -123,6 +123,23 @@ describe('Finance employee navigation', () => {
 		expect(JSON.parse(init.body)).toEqual({ query: '应付账款' });
 	});
 
+	it('does not retain guidance after a lookup that only grants location', async () => {
+		const guide = { zh: '查看应付款', en: 'Review bills', ja: '買掛金を確認' };
+		setup({ ...result, hits: [{ ...hit, guide }] });
+		expect((await locate()).hits[0].guide).toEqual(guide);
+		setup(result);
+		expect((await locate()).hits[0].guide).toBeUndefined();
+	});
+
+	it.each([
+		null, [], { zh: 'only' }, { ...labels, extra: 'more' }, { ...labels, en: ' ' },
+		{ ...labels, zh: '#/unconfirmed' }, { ...labels, ja: '<a>' }, { ...labels, en: '/api/example' },
+		{ ...labels, en: 'https://example.invalid' }, { ...labels, en: 'x'.repeat(161) }
+	])('rejects a malformed or actionable guide %#', async (guide) => {
+		setup({ ...result, hits: [{ ...hit, guide }] });
+		await expect(locate()).rejects.toMatchObject({ status: 403 });
+	});
+
 	it('does not require a lease for an empty result', async () => {
 		setup({ ...result, status: 'unavailable', hits: [], valid_for_ms: undefined });
 		expect((await locate()).hits).toEqual([]);
@@ -1071,7 +1088,7 @@ describe('THERE business catalog', () => {
 
 	const holdoutCheck = { ...roleCheck, scope: 'isolated_holdout' };
 	const followup = { ...roleCheck, scope: 'isolated_followup', languages: byLanguage };
-	for (const key of ['regression', 'transfer'] as const) {
+	for (const key of ['regression', 'transfer', 'context'] as const) {
 		const field = key + '_validation';
 		const scope = 'isolated_' + key;
 		const metric = { ...followup, scope };

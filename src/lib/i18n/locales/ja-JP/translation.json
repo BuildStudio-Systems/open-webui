@@ -3507,6 +3507,7 @@
   "Show all test groups": "すべてのテストを表示",
   "Show fewer test groups": "他のテストを閉じる",
   "Filter and field regression": "絞り込みと項目の回帰テスト",
+  "Workflow context regression": "業務シナリオの回帰テスト",
   "Company export regression": "会社データ出力の回帰テスト",
   "Follow-up regression": "追加の業務フロー回帰テスト",
   "Independent workflow test": "業務フローの独立テスト",

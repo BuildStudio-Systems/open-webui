@@ -3519,6 +3519,7 @@
   "Show all test groups": "Show all test groups",
   "Show fewer test groups": "Show fewer test groups",
   "Filter and field regression": "Filter and field regression",
+  "Workflow context regression": "Workflow context regression",
   "Company export regression": "Company export regression",
   "Follow-up regression": "Follow-up regression",
   "Independent workflow test": "Independent workflow test",

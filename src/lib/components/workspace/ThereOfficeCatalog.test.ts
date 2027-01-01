@@ -137,6 +137,7 @@ describe('Office catalog refresh lifecycle', () => {
 		const labels = [
 			'Workflow regression',
 			'Follow-up regression',
+			'Workflow context regression',
 			'Filter and field regression',
 			'Company export regression',
 			'Independent workflow test',

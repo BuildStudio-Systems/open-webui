@@ -180,6 +180,7 @@ export const hasOfficeNavigation = async (token: string, signal: AbortSignal) =>
 
 type OfficePage = {
 	entry: string;
+	guide?: { zh: string; en: string; ja: string };
 	labels: { zh: string; en: string; ja: string };
 };
 
@@ -248,7 +249,20 @@ export async function locateOfficePage(
 		)
 			throw new ThereRequestError(403, 'Navigation unavailable');
 		const { zh, en, ja } = row.labels;
-		return { entry: row.entry, labels: { zh, en, ja } };
+		const page: OfficePage = { entry: row.entry, labels: { zh, en, ja } };
+		const guide = row.guide;
+		if (guide !== undefined) {
+			if (
+				!guide || typeof guide !== 'object' || Array.isArray(guide) ||
+				Object.keys(guide).length !== 3 ||
+				![guide.zh, guide.en, guide.ja].every(
+					(text) => validPageLabel(text) && !/(?:#\/|:\/\/|\/api\/|[<>])/i.test(text)
+				)
+			)
+				throw new ThereRequestError(403, 'Navigation unavailable');
+			page.guide = { zh: guide.zh, en: guide.en, ja: guide.ja };
+		}
+		return page;
 	});
 	return { status: result.status, hits, expires: started + lease };
 }
@@ -410,6 +424,7 @@ export type OfficeCatalog = {
 	followup_validation?: WorkflowRegression<'isolated_followup'>;
 	regression_validation?: WorkflowRegression<'isolated_regression'>;
 	transfer_validation?: WorkflowRegression<'isolated_transfer'>;
+	context_validation?: WorkflowRegression<'isolated_context'>;
 	holdout_validation?: OfficeSearchMetrics & {
 		scope: 'isolated_holdout';
 		cases: 36;
@@ -514,9 +529,9 @@ const validLanguageResults = (
 };
 
 const validRegression = (
-	result: OfficeCatalog['followup_validation' | 'regression_validation' | 'transfer_validation'],
+	result: OfficeCatalog['followup_validation' | 'regression_validation' | 'transfer_validation' | 'context_validation'],
 	version: string,
-	scope: 'isolated_followup' | 'isolated_regression' | 'isolated_transfer'
+	scope: 'isolated_followup' | 'isolated_regression' | 'isolated_transfer' | 'isolated_context'
 ) =>
 	result === undefined ||
 	(result?.scope === scope &&
@@ -1008,6 +1023,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validRegression(result.followup_validation, result.source_catalog.version, 'isolated_followup') ||
 		!validRegression(result.regression_validation, result.source_catalog.version, 'isolated_regression') ||
 		!validRegression(result.transfer_validation, result.source_catalog.version, 'isolated_transfer') ||
+		!validRegression(result.context_validation, result.source_catalog.version, 'isolated_context') ||
 		!validSearchLanguages(result) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||

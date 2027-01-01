@@ -457,7 +457,7 @@
 		{@const source = snapshot.source_catalog}
 		{@const metrics = [
 			snapshot.holdout_validation, snapshot.validation, snapshot.transfer_validation,
-			snapshot.regression_validation, snapshot.followup_validation, snapshot.workflow_validation,
+			snapshot.context_validation, snapshot.regression_validation, snapshot.followup_validation, snapshot.workflow_validation,
 			snapshot.role_validation, snapshot.retrieval
 		].filter((item): item is NonNullable<typeof item> => item !== undefined)}
 		{@const index = snapshot.index}
@@ -930,6 +930,8 @@
 								{$i18n.t('Independent workflow test')}
 							{:else if metric.scope === 'isolated_regression'}
 								{$i18n.t('Filter and field regression')}
+							{:else if metric.scope === 'isolated_context'}
+								{$i18n.t('Workflow context regression')}
 							{:else if metric.scope === 'isolated_transfer'}
 								{$i18n.t('Company export regression')}
 							{:else if metric.scope === 'isolated_followup'}

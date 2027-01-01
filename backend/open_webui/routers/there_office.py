@@ -70,13 +70,15 @@ router = APIRouter(prefix='/office', dependencies=[Depends(private)], route_clas
 
 
 async def grants(db, subject, *, lock=False):
+    from integrations.knowledge_catalog.finance_guides import RIGHTS
+
     query = select(AccessGrant.resource_id, AccessGrant.permission).where(
         AccessGrant.resource_type == 'there_office',
         AccessGrant.principal_type == 'user',
         AccessGrant.principal_id == subject,
         AccessGrant.resource_id.in_([
             'finance.inventory', 'finance.sync', 'finance.rollback', 'portfolio.inventory', 'finance.locate',
-            office_status.GRANT[0], *office_portfolio.RESOURCES,
+            office_status.GRANT[0], *office_portfolio.RESOURCES, *RIGHTS,
         ]),
     )
     if lock:
@@ -194,9 +196,11 @@ async def authorized(request, user, db, action=None, *, lock=False, system=SYSTE
 
 async def employee_access(request, user, db, *, lock=False):
     await current_user(request, user)
-    if ('finance.locate', 'read') not in await grants(db, user.id, lock=lock):
+    rights = await grants(db, user.id, lock=lock)
+    if ('finance.locate', 'read') not in rights:
         reject(403)
     check_deadline(request)
+    return frozenset(rights)
 
 
 async def read_binding(binding, request, user):
@@ -243,7 +247,7 @@ def employee_providers(request):
 async def employee_context(request, user):
     binding, require_providers = employee_providers(request)
     async with get_async_db() as db:
-        await employee_access(request, user, db)
+        initial = await employee_access(request, user, db)
     from integrations.finance.office_locator.web_binding import BoundNavigation, FinanceBindingProvider
 
     if type(binding) is not FinanceBindingProvider:
@@ -256,13 +260,14 @@ async def employee_context(request, user):
     require_providers()
 
     async def revalidate(db):
-        await employee_access(request, user, db, lock=True)
+        rights = await employee_access(request, user, db, lock=True)
         require_providers()
         if not native.refresh(await read_binding(binding, request, user)):
             reject(403)
         require_providers()
+        return initial & rights
 
-    async def finalize(deployment, receipt=None):
+    async def finalize(deployment, receipt=None, *, unlocked=False):
         # Reconfirm Finance after slow Web and directory checks, then refuse
         # any Web logout or provider replacement during the Finance wait.
         await current_user(request, user)
@@ -278,9 +283,18 @@ async def employee_context(request, user):
         if not await native.finish():
             reject(403)
         require_providers()
-        return min(deadline, check_deadline(request))
+        # SQLite has no row-level shared locks. A separate short read
+        # also sees revocations committed during the last identity wait.
+        rights = initial
+        if unlocked:
+            async with get_async_db() as latest:
+                rights &= await grants(latest, user.id)
+            if ('finance.locate', 'read') not in rights:
+                reject(403)
+            require_providers()
+        return min(deadline, check_deadline(request)), rights
 
-    return native, revalidate, finalize
+    return native, revalidate, finalize, initial
 
 
 @router.get('/navigation')
@@ -288,7 +302,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
     """Availability only. No Finance route, lease or identity is returned here."""
     try:
         async with asyncio.timeout(8):
-            native, revalidate, finalize = await employee_context(request, user)
+            native, revalidate, finalize, _ = await employee_context(request, user)
             source = request.app.state.office_source
             edition = await asyncio.to_thread(source.load)
             deployment = source.deployment_check(edition)
@@ -297,7 +311,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
                 await office_navigation.active(db, edition, lock=True)
                 await revalidate(db)
                 await confirm_deployment(deployment)
-                final = await finalize(deployment)
+                final, _ = await finalize(deployment, unlocked=db.get_bind().dialect.name == 'sqlite')
             check_deadline(request)
             if session_time(request) >= min(final, native.deadline):
                 reject(503)
@@ -313,7 +327,7 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
     try:
         async with asyncio.timeout(8):
             # The trusted middleware maps this request to its native Finance session.
-            native, revalidate, finalize = await employee_context(request, user)
+            native, revalidate, finalize, initial = await employee_context(request, user)
             result = await office_navigation.locate(
                 request.app.state.office_source,
                 native,
@@ -321,7 +335,7 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
                 get_async_db,
                 revalidate,
                 finalize,
-                read_proof=confirm_deployment,
+                read_proof=confirm_deployment, initial_rights=initial,
             )
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)

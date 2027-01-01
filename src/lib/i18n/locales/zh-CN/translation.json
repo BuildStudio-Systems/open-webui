@@ -3531,6 +3531,7 @@
   "Show all test groups": "展开全部测试组",
   "Show fewer test groups": "收起其他测试组",
   "Filter and field regression": "筛选与字段回归测试",
+  "Workflow context regression": "业务场景回归测试",
   "Company export regression": "公司导出回归测试",
   "Follow-up regression": "补充流程回归测试",
   "Independent workflow test": "独立业务流程测试",

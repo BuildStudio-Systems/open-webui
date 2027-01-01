@@ -20,14 +20,20 @@ audit = sa.table(
 )
 
 
-async def active(db, edition, *, lock=False, keys=()):
+async def publication(db, edition, *, lock=False, keys=()):
+    """Keep the receipt internal. Generation and content alone cannot identify a restored publication."""
     head = await index.state(db, 'finance', lock=lock)
-    snapshot = await index.snapshot(db, 'finance', head.generation, lock=lock)
+    snapshot, proof = await index.published_snapshot(db, 'finance', head.generation, lock=lock)
     if not snapshot or head.failures or snapshot.digest != edition.digest:
         raise index.SourceFailure('unconfirmed_index')
     if keys:
         await index.verify_documents(db, snapshot, keys=keys, lock=lock)
-    return head.generation
+    return head.generation, proof
+
+
+async def active(db, edition, *, lock=False, keys=()):
+    generation, _ = await publication(db, edition, lock=lock, keys=keys)
+    return generation
 
 
 class DatabaseAudit:
@@ -75,8 +81,8 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
     deployment = source.deployment_check(edition)
     await read_proof(deployment)
     async with connect() as db:
-        generation = await active(db, edition)
-    recorder = DatabaseAudit(connect, generation)
+        selected = await publication(db, edition)
+    recorder = DatabaseAudit(connect, selected[0])
     locator = source.locator(edition, recorder)
     expires = 0
     recheck = decision_hash = None
@@ -119,7 +125,7 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
             raise index.SourceFailure('guide_audit_unavailable') from None
     async with connect() as db:
         keys = tuple(hit['id'] for hit in result['hits'])
-        if generation != await active(db, edition, lock=True, keys=keys):
+        if selected != await publication(db, edition, lock=True, keys=keys):
             raise index.SourceFailure('index_changed')
         deployment.remaining()
         rights = await check(db)
@@ -129,7 +135,8 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
         # waits, while the exact grant, edition and selected rows remain locked.
         await read_proof(deployment)
         web_deadline, final_rights = await finalize(
-            deployment, recheck if keys else None, unlocked=db.get_bind().dialect.name == 'sqlite',
+            deployment, recheck if keys else None,
+            db=db, edition=edition, selected=selected, keys=keys,
         )
         rights &= final_rights
     if not native.valid():

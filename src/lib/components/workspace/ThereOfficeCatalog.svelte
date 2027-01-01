@@ -160,6 +160,8 @@
 	let verificationTimer: number | undefined;
 	let operations: OfficeOperations | undefined;
 	let operationsTimer: number | undefined;
+	let operationsUntil = 0;
+	let blurred = false;
 	let focusEpoch = 0;
 	let deployment: OfficeCatalog['source_deployment_status'] = 'unverified';
 	let secondsLeft = 0;
@@ -177,13 +179,25 @@
 
 	function clearOperations() {
 		window.clearTimeout(operationsTimer);
+		operationsUntil = 0;
 		operations = undefined;
 	}
 
 	function loseFocus() {
+		blurred = true;
 		focusEpoch++;
 		clearConfirmation();
+		// Retain only the deadline, never a status value, until focus returns.
+		operations = undefined;
+	}
+
+	function resumeOperations() {
+		if (busy || blurred || document.hidden || !document.hasFocus() || operations || !operationsUntil)
+			return;
+		const until = operationsUntil;
 		clearOperations();
+		// Read back the catalog once. Never replay a write or its confirmation.
+		if (performance.now() < until) void refresh(undefined, undefined, true);
 	}
 
 	function hideNotice() {
@@ -194,7 +208,8 @@
 
 	function clear() {
 		operation?.abort();
-		loseFocus();
+		clearConfirmation();
+		clearOperations();
 		window.clearTimeout(verificationTimer);
 		deployment = 'unverified';
 		secondsLeft = 0;
@@ -346,7 +361,7 @@
 				};
 			}
 			const requestedAt = performance.now();
-			const focus = document.hasFocus() ? focusEpoch : -1;
+			const focus = !blurred && document.hasFocus() ? focusEpoch : -1;
 			const next = await getOfficeCatalog(sessionToken, signal);
 			if (isCurrent(signal)) {
 				const status = next.operations;
@@ -359,10 +374,11 @@
 				failed = false;
 				window.clearTimeout(verificationTimer);
 				updateVerification(next, requestedAt, signal);
-				if (status && focus === focusEpoch && document.hasFocus() && !document.hidden) {
+				if (status && next.access?.inventory && !document.hidden) {
 					const remaining = officeOperationsRemaining(status, requestedAt);
 					if (remaining > 0) {
-						operations = status;
+						operationsUntil = requestedAt + status.valid_for_ms;
+						if (!blurred && focus === focusEpoch && document.hasFocus()) operations = status;
 						operationsTimer = window.setTimeout(clearOperations, remaining);
 					}
 				}
@@ -387,6 +403,7 @@
 			if (!signal.aborted) {
 				busy = false;
 				pendingPortfolio = false;
+				resumeOperations();
 			}
 		}
 	}
@@ -403,6 +420,11 @@
 				onDenied();
 			}
 		};
+		const regainFocus = () => {
+			blurred = false;
+			checkSession();
+			resumeOperations();
+		};
 		const tokenChanged = (event: StorageEvent) => {
 			if (!event.key || event.key === 'token') {
 				clear();
@@ -412,7 +434,7 @@
 		document.addEventListener('visibilitychange', visibility);
 		window.addEventListener('pagehide', clear);
 		window.addEventListener('pageshow', restore);
-		window.addEventListener('focus', checkSession);
+		window.addEventListener('focus', regainFocus);
 		// Same-tab account changes do not dispatch storage events.
 		const sessionCheck = window.setInterval(checkSession, 1000);
 		window.addEventListener('blur', loseFocus);
@@ -426,7 +448,7 @@
 			document.removeEventListener('visibilitychange', visibility);
 			window.removeEventListener('pagehide', clear);
 			window.removeEventListener('pageshow', restore);
-			window.removeEventListener('focus', checkSession);
+			window.removeEventListener('focus', regainFocus);
 			window.clearInterval(sessionCheck);
 			window.removeEventListener('blur', loseFocus);
 			window.removeEventListener('storage', tokenChanged);

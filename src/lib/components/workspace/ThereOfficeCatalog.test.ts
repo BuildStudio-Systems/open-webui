@@ -4,9 +4,11 @@ import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	financeRollbackPreview,
+	officeOperationsRemaining,
 	portfolioRollbackPreview,
 	ThereRequestError,
-	type OfficeCatalog
+	type OfficeCatalog,
+	type OfficeOperations
 } from '../../apis/there';
 
 vi.mock('$lib/constants', () => ({ WEBUI_API_BASE_URL: '/api/v1' }));
@@ -81,8 +83,20 @@ function reviewed(generation: number, rollback = true): OfficeCatalog {
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
-	const promise = new Promise<T>((done) => (resolve = done));
-	return { promise, resolve };
+	let reject!: (error: Error) => void;
+	const promise = new Promise<T>((done, fail) => {
+		resolve = done;
+		reject = fail;
+	});
+	return { promise, resolve, reject };
+}
+
+function sampleStatus(checked_at = updated): OfficeOperations {
+	return {
+		source_status: 'recent_snapshot', checked_at, oldest_observed_at: checked_at - 1,
+		local_restore: 'consistent', asset_binding: 'confirmed', independent_restore: 'confirmed',
+		audit_status: 'normal', valid_for_ms: 2000
+	};
 }
 
 let cleanup: () => void;
@@ -100,7 +114,7 @@ function mount() {
 		onMount: (callback: typeof setup) => (setup = callback), window: browser, document,
 		localStorage, getOfficeCatalog, submit, onDenied, financeRollbackPreview, portfolioRollbackPreview,
 		ThereRequestError, officeDeploymentState: () => ({ status: 'unverified', remaining: 0 }),
-		officeOperationsRemaining: () => 2_000
+		officeOperationsRemaining
 	});
 	return { ...component, get state() { return component.state; }, getOfficeCatalog, submit, onDenied, browser, document, localStorage,
 		start: () => { cleanup = setup(); } };
@@ -108,7 +122,7 @@ function mount() {
 
 describe('Office catalog refresh lifecycle', () => {
 	beforeEach(() => {
-		vi.useFakeTimers();
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
 	});
 	afterEach(() => {
 		cleanup?.();
@@ -512,7 +526,7 @@ describe('Office catalog refresh lifecycle', () => {
 	it('drops an operations lease on blur, refuses the pending renewal, and still refreshes the main catalog', async () => {
 		const page = mount();
 		const pending = deferred<OfficeCatalog>();
-		const ops = { source_status: 'recent_snapshot' } as OfficeCatalog['operations'];
+		const ops = sampleStatus();
 		page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(2), operations: ops })
 			.mockReturnValueOnce(pending.promise);
 		page.start();
@@ -524,5 +538,111 @@ describe('Office catalog refresh lifecycle', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(page.state.operations).toBeUndefined();
 		expect(page.state.snapshot?.index.generation).toBe(3);
+	});
+
+	it('drops a live sample on blur and reads once on focus without restoring the previous value', async () => {
+		const page = mount();
+		const next = deferred<OfficeCatalog>();
+		const first = sampleStatus();
+		const fresh = sampleStatus(updated + 1);
+		page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(2), operations: first })
+			.mockReturnValueOnce(next.promise);
+		page.start();
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(page.state.operations).toBe(first);
+		page.confirm();
+		page.browser.dispatchEvent(new Event('blur'));
+		expect(page.state.operations).toBeUndefined();
+		expect(page.state.confirming).toBe(false);
+		page.browser.dispatchEvent(new Event('focus'));
+		page.browser.dispatchEvent(new Event('focus'));
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(2);
+		expect(page.state.operations).toBeUndefined();
+		await vi.advanceTimersByTimeAsync(500);
+		next.resolve({ ...overview(2), operations: fresh });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.state.operations).toBe(fresh);
+		expect(page.state.confirming).toBe(false);
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(page.state.operations).toBeUndefined();
+		page.browser.dispatchEvent(new Event('focus'));
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(2);
+		expect(page.submit).not.toHaveBeenCalled();
+	});
+
+	it.each(['intact', 'removed', 'expired', 'denied', 'unavailable'])(
+		'coalesces focus during a delayed catalog read and respects a %s response',
+		async (result) => {
+			const page = mount();
+			const pending = deferred<OfficeCatalog>();
+			const fresh = sampleStatus(updated + 1);
+			page.getOfficeCatalog.mockReturnValueOnce(pending.promise)
+				.mockResolvedValueOnce({ ...overview(3), operations: fresh });
+			page.start();
+			page.browser.dispatchEvent(new Event('blur'));
+			page.browser.dispatchEvent(new Event('focus'));
+			page.browser.dispatchEvent(new Event('focus'));
+			expect(page.getOfficeCatalog).toHaveBeenCalledTimes(1);
+			if (result === 'expired') await vi.advanceTimersByTimeAsync(2_001);
+			if (result === 'denied' || result === 'unavailable') {
+				pending.reject(new ThereRequestError(result === 'denied' ? 403 : 503, 'unavailable'));
+			} else {
+				pending.resolve(result === 'removed' ? overview(2) : { ...overview(2), operations: sampleStatus() });
+			}
+			await vi.advanceTimersByTimeAsync(0);
+			page.browser.dispatchEvent(new Event('focus'));
+			expect(page.getOfficeCatalog).toHaveBeenCalledTimes(result === 'intact' ? 2 : 1);
+			expect(page.state.operations).toBe(result === 'intact' ? fresh : undefined);
+			expect(page.onDenied).toHaveBeenCalledTimes(result === 'denied' ? 1 : 0);
+			expect(page.submit).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each(['hidden', 'unmounted', 'changed login', 'expired', 'no grant'])(
+		'does not request an operations renewal when %s',
+		async (reason) => {
+			const page = mount();
+			page.getOfficeCatalog.mockResolvedValueOnce(
+				reason === 'no grant' ? overview(2) : { ...overview(2), operations: sampleStatus() }
+			);
+			page.start();
+			await vi.advanceTimersByTimeAsync(0);
+			page.browser.dispatchEvent(new Event('blur'));
+			if (reason === 'expired') await vi.advanceTimersByTimeAsync(2_001);
+			if (reason === 'changed login') page.localStorage.token = 'different-login';
+			if (reason === 'hidden') {
+				page.document.hidden = true;
+				page.document.dispatchEvent(new Event('visibilitychange'));
+			}
+			if (reason === 'unmounted') cleanup();
+			page.browser.dispatchEvent(new Event('focus'));
+			expect(page.state.operations).toBeUndefined();
+			expect(page.getOfficeCatalog).toHaveBeenCalledTimes(1);
+			expect(page.onDenied).toHaveBeenCalledTimes(reason === 'changed login' ? 1 : 0);
+		}
+	);
+
+	it.each(['sync', 'rollback'] as const)('does not replay %s on focus during readback', async (action) => {
+		const page = mount();
+		const pending = deferred<OfficeCatalog>();
+		page.getOfficeCatalog.mockResolvedValueOnce(overview(2)).mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(overview(3));
+		page.submit.mockResolvedValue({ status: 'applied' });
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		if (action === 'rollback') page.confirm();
+		const completion = page.refresh(action);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(2);
+		page.browser.dispatchEvent(new Event('blur'));
+		page.browser.dispatchEvent(new Event('focus'));
+		pending.resolve({ ...overview(3), operations: sampleStatus() });
+		await completion;
+		await vi.advanceTimersByTimeAsync(0);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(3);
+		expect(page.submit).toHaveBeenCalledTimes(1);
+		expect(page.state.operations).toBeUndefined();
+		expect(page.state.receipt).toBe('applied');
+		expect(page.state.confirming).toBe(false);
 	});
 });

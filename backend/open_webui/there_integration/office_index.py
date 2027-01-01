@@ -207,6 +207,7 @@ async def verify_publications(db, versions, *, lock=False, operation_id=None):
         raise UnconfirmedPublication('unconfirmed_publication')
     for row in versions:
         _check_publication(row, receipts.get(row.generation))
+    return receipts
 
 
 async def _publish(db, system, generation, audit):
@@ -220,9 +221,10 @@ async def _publish(db, system, generation, audit):
     ))
 
 
-async def snapshot(db, system, generation, *, lock=False, operation_id=None):
+async def published_snapshot(db, system, generation, *, lock=False, operation_id=None):
+    """Return one verified edition and its existing publication binding together."""
     if not generation:
-        return None
+        return None, None
     query = sa.select(editions).where(editions.c.system == system, editions.c.generation == generation)
     if lock:
         query = query.with_for_update(read=True)
@@ -230,7 +232,12 @@ async def snapshot(db, system, generation, *, lock=False, operation_id=None):
     if row is None:
         raise SourceFailure('missing_snapshot')
     validate(row)
-    await verify_publications(db, [row], lock=lock, operation_id=operation_id)
+    receipts = await verify_publications(db, [row], lock=lock, operation_id=operation_id)
+    return row, receipts[generation].proof
+
+
+async def snapshot(db, system, generation, *, lock=False, operation_id=None):
+    row, _ = await published_snapshot(db, system, generation, lock=lock, operation_id=operation_id)
     return row
 
 

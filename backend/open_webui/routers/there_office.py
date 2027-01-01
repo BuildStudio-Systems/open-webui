@@ -306,7 +306,7 @@ async def employee_context(request, user):
         require_providers()
         return initial & rights
 
-    async def finalize(deployment, receipt=None, *, unlocked=False):
+    async def finalize(deployment, receipt=None, *, db, edition, selected, keys=()):
         # Reconfirm Finance after slow Web and directory checks, then refuse
         # any Web logout or provider replacement during the Finance wait.
         await current_user(request, user)
@@ -327,14 +327,27 @@ async def employee_context(request, user):
         if not await native.finish():
             reject(403)
         require_providers()
-        # SQLite has no row-level shared locks. A separate short read
-        # also sees revocations committed during the last identity wait.
+        # Finance may have blocked on receipt confirmation or withdrawal
+        # delivery. Check the exact Web login again, without issuing a new decision.
+        deployment.remaining()
+        check_deadline(request)
+        await session_after_proof(request, user)
+        require_providers()
+        deployment.remaining()
+        check_deadline(request)
+        if not await native.after_login():
+            reject(403)
+        require_providers()
         rights = initial
-        if unlocked:
-            async with get_async_db() as latest:
-                rights &= await grants(latest, user.id)
-            if ('finance.locate', 'read') not in rights:
-                reject(403)
+        if db.get_bind().dialect.name == 'sqlite':
+            # Authorize first, then verify only the previously released hits
+            # in the same fresh snapshot. No owner waits inside this read.
+            async with sqlite_delivery_snapshot() as latest:
+                rights = initial & await grants(latest, user.id)
+                if ('finance.locate', 'read') not in rights:
+                    reject(403)
+                if selected != await office_navigation.publication(latest, edition, keys=keys):
+                    reject(503)
             require_providers()
         return min(deadline, check_deadline(request)), rights
 
@@ -352,11 +365,11 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
             deployment = source.deployment_check(edition)
             await confirm_deployment(deployment)
             async with get_async_db() as db:
-                await office_navigation.active(db, edition, lock=True)
+                selected = await office_navigation.publication(db, edition, lock=True)
                 deployment.remaining()
                 await revalidate(db)
                 await confirm_deployment(deployment)
-                final, _ = await finalize(deployment, unlocked=db.get_bind().dialect.name == 'sqlite')
+                final, _ = await finalize(deployment, db=db, edition=edition, selected=selected)
             check_deadline(request)
             if session_time(request) >= min(final, native.deadline):
                 reject(503)
@@ -470,13 +483,19 @@ async def confirm_deployment(recheck):
         reject(503)
 
 
-async def sqlite_delivery(user, rights, automatic, details, reviewed):
+@asynccontextmanager
+async def sqlite_delivery_snapshot():
     # SQLite ignores FOR SHARE. Use one new read snapshot after all remote
     # waits. Keep it only for local reads, with no external calls or writes.
     async with get_async_db() as latest:
         connection = await latest.connection()
         if not await connection.run_sync(lambda c: c.connection.driver_connection.in_transaction):
             await connection.exec_driver_sql('BEGIN')
+        yield latest
+
+
+async def sqlite_delivery(user, rights, automatic, details, reviewed):
+    async with sqlite_delivery_snapshot() as latest:
         rights &= await grants(latest, user.id)
         if ('finance.inventory', 'read') not in rights:
             reject(403)

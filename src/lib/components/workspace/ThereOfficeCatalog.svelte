@@ -558,6 +558,27 @@
 					>
 				{/each}
 			</div>
+			{#if source.reviewed_navigation !== undefined}
+				<div class="min-w-0 space-y-2" data-office-policy>
+					<div class="flex flex-wrap items-baseline justify-between gap-1 text-sm">
+						<span id="office-policy-label">{$i18n.t('Pages covered by the local access policy')}</span>
+						<strong class="tabular-nums">
+							{number.format(source.reviewed_navigation)} / {number.format(source.navigation_candidates)}
+						</strong>
+					</div>
+					<progress
+						class="block h-2 w-full overflow-hidden rounded-full accent-blue-600"
+						aria-labelledby="office-policy-label"
+						value={source.reviewed_navigation}
+						max={source.navigation_candidates}
+					></progress>
+					<p class={secondary}>
+						{$i18n.t('Another {{remaining}} pages are on hold. Each lookup still needs live authorization.', {
+							remaining: number.format(source.navigation_candidates - source.reviewed_navigation)
+						})}
+					</p>
+				</div>
+			{/if}
 			<div class="min-w-0 space-y-2" data-office-coverage>
 				<div class="flex flex-wrap items-baseline justify-between gap-1 text-sm">
 					<span id="office-evidence-label">{$i18n.t('Reviewed page-to-API links')}</span>

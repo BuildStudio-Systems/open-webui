@@ -97,18 +97,12 @@ async def locate(source, native, query, connect, check, finalize):
         if generation != await active(db, edition, lock=True, keys=keys):
             raise index.SourceFailure('index_changed')
         await check(db)
-        if keys:
-            # Changes in Finance can race the final Web access check. Never release
-            # twice. Verify the existing receipt while the selected rows are locked.
-            try:
-                verified = callable(recheck) and await asyncio.to_thread(recheck) is True
-            except Exception:
-                verified = False
-            if not verified:
-                return {'status': 'denied', 'hits': []}
-        # The deployment can change while the owner rechecks the session and receipt.
+        if keys and not callable(recheck):
+            return {'status': 'denied', 'hits': []}
+        # Recheck the one existing receipt after the deployment and identity
+        # waits, while the exact grant, edition and selected rows remain locked.
         final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
-        web_deadline = await finalize()
+        web_deadline = await finalize(recheck if keys else None)
     if result['hits']:
         if not native.valid():
             return {'status': 'denied', 'hits': []}

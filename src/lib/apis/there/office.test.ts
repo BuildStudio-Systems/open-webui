@@ -24,7 +24,8 @@ const source = {
 	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
 	navigation_candidates: 90,
 	held: 1140,
-	reviewed_held_relations: 170,
+	reviewed_held_relations: 171,
+	reviewed_navigation: 72,
 	executable: 0
 };
 
@@ -37,7 +38,7 @@ const overview = {
 	candidate_catalogs: [
 		{
 			...source, version: '586', catalog_status: 'candidate', total: 51, held: 51,
-			navigation_candidates: 0, reviewed_held_relations: 0,
+			navigation_candidates: 0, reviewed_held_relations: 0, reviewed_navigation: 0,
 			by_channel: { web: 12, api: 22, protocol: 12, action: 5 }
 		}
 	],
@@ -868,6 +869,9 @@ describe('THERE business catalog', () => {
 		{ total: 1281 },
 		{ held: 1139 },
 		{ navigation_candidates: 91 },
+		{ reviewed_navigation: 73 },
+		{ reviewed_navigation: null },
+		{ reviewed_navigation: false },
 		{ reviewed_held_relations: 1141 },
 		{ executable: 1 },
 		{ by_channel: { ...source.by_channel, web: 120, api: 1033 } },
@@ -915,6 +919,7 @@ describe('THERE business catalog', () => {
 		{ total: 50 },
 		{ held: 50 },
 		{ navigation_candidates: 1 },
+		{ reviewed_navigation: 1 },
 		{ executable: 1 },
 		{ reviewed_held_relations: 1 },
 		{ by_channel: { ...candidate.by_channel, api: 23 } },

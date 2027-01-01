@@ -244,9 +244,12 @@ async def employee_context(request, user):
             reject(403)
         require_providers()
 
-    async def finalize():
-        # A local logout or a provider replacement may occur during Finance I/O.
-        if not await native.confirm_assignment():
+    async def finalize(receipt=None):
+        # Reconfirm Finance after slow Web and directory checks, then refuse
+        # any Web logout or provider replacement during the Finance wait.
+        await current_user(request, user)
+        require_providers()
+        if not await native.confirm_assignment(receipt):
             reject(403)
         await current_user(request, user)
         require_providers()

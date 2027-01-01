@@ -3492,6 +3492,8 @@
   "Eligible for navigation": "Eligible for navigation",
   "Pending review": "Pending review",
   "Executable actions": "Executable actions",
+  "Pages covered by the local access policy": "Pages covered by the local access policy",
+  "Another {{remaining}} pages are on hold. Each lookup still needs live authorization.": "Another {{remaining}} pages are on hold. Each lookup still needs live authorization.",
   "Reviewed page-to-API links": "Reviewed page-to-API links",
   "Records without a reviewed link": "{{remaining}} records still need a link review.",
   "Reviewing a link does not enable API access.": "Reviewing a link does not enable API access.",

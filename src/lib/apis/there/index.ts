@@ -259,6 +259,7 @@ export type OfficeCatalogInventory = {
 	total: number;
 	by_channel: { web: number; api: number; protocol: number; action: number };
 	navigation_candidates: number;
+	reviewed_navigation?: number;
 	held: number;
 	reviewed_held_relations: number;
 	executable: number;
@@ -687,6 +688,7 @@ const validInventory = (row: OfficeCatalogInventory) =>
 	[
 		row.total,
 		row.navigation_candidates,
+		row.reviewed_navigation ?? 0,
 		row.held,
 		row.reviewed_held_relations,
 		row.executable,
@@ -704,6 +706,7 @@ const validFinanceSource = (row: OfficeCatalogInventory) =>
 	row.total === 1230 &&
 	row.held === 1140 &&
 	row.navigation_candidates === 90 &&
+	(row.reviewed_navigation === undefined || row.reviewed_navigation === 72) &&
 	row.executable === 0 &&
 	row.reviewed_held_relations <= row.held &&
 	Object.keys(row.by_channel).length === 4 &&
@@ -728,6 +731,7 @@ const validCandidates = ({
 		row.total === 51 &&
 		row.held === 51 &&
 		row.navigation_candidates === 0 &&
+		(row.reviewed_navigation === undefined || row.reviewed_navigation === 0) &&
 		row.executable === 0 &&
 		row.reviewed_held_relations === 0 &&
 		Object.keys(row.by_channel).length === 4 &&

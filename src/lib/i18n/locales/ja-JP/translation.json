@@ -3480,6 +3480,8 @@
   "Eligible for navigation": "案内の対象",
   "Pending review": "審査待ち",
   "Executable actions": "実行可能な操作",
+  "Pages covered by the local access policy": "ローカルのアクセス規則で確認済みのページ",
+  "Another {{remaining}} pages are on hold. Each lookup still needs live authorization.": "残り {{remaining}} ページは保留中です。検索のたびに最新の権限を確認します。",
   "Reviewed page-to-API links": "確認済みのページと API の関連",
   "Records without a reviewed link": "関連が未確認の項目は残り {{remaining}} 件です。",
   "Reviewing a link does not enable API access.": "関連を確認しても API の利用権限は付与されません。",

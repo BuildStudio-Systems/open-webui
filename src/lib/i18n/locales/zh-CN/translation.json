@@ -3504,6 +3504,8 @@
   "Eligible for navigation": "可申请定位",
   "Pending review": "待审",
   "Executable actions": "可执行操作",
+  "Pages covered by the local access policy": "本地访问策略覆盖的页面",
+  "Another {{remaining}} pages are on hold. Each lookup still needs live authorization.": "另有 {{remaining}} 个页面暂缓开放。每次定位都需实时授权。",
   "Reviewed page-to-API links": "已核对的页面与接口关联",
   "Records without a reviewed link": "还有 {{remaining}} 条记录未核对关联。",
   "Reviewing a link does not enable API access.": "核对关联不会开通接口权限。",

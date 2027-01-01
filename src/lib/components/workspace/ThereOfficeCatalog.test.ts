@@ -272,16 +272,18 @@ describe('Office catalog refresh lifecycle', () => {
 	});
 
 	it.each(['en-US', 'ja-JP', 'zh-CN'])('labels potentially saving paths separately in %s', (language) => {
-		const label = 'May save price list changes before reading';
+		const label = 'May save or issue before reading';
 		const explanation =
-			'The first five counts can overlap. Issuance does not confirm receipt. Some entry paths may save price list changes before reading. Those paths are counted separately. No API calls are enabled.';
+			'The first five counts can overlap. Issuance does not confirm receipt. Flows that may save a price list or issue a document before reading are counted separately. No API calls are enabled.';
 		const translations = JSON.parse(readFileSync(`src/lib/i18n/locales/${language}/translation.json`, 'utf8'));
 		expect(source).toContain('data-office-effect="save-before-read"');
 		expect(source).toContain('number.format(effects.may_save_before_read)');
 		expect(source).toContain(`$i18n.t('${label}')`);
 		expect(source).toContain(`$i18n.t('${explanation}')`);
 		expect(translations[label]).toBeTruthy();
-		expect(translations[explanation]).toBeTruthy();
+		expect(translations[explanation]).toContain(
+			({ 'en-US': 'issue a document', 'ja-JP': '帳票を発行', 'zh-CN': '开具单据' } as Record<string, string>)[language]
+		);
 		expect(source).toContain("['Record export issuance', effects.may_record_issuance]");
 		expect(translations['Record export issuance']).toBeTruthy();
 	});

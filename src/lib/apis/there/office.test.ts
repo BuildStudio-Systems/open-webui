@@ -989,6 +989,28 @@ describe('THERE business catalog', () => {
 		individual_scope: 3, separate_identity: 3, aggregation: 2
 	};
 
+	// The old and current projections both add up individually. Mixing
+	// publication counts must fail even when the page policy is unchanged.
+	it.each([
+		[303, 731, 242, true], [306, 728, 239, true],
+		[306, 731, 242, false], [303, 728, 239, false],
+		[306, 728, 242, false], [306, 731, 239, false]
+	] as const)('checks attachment review totals %i/%i/%i', async (links, api, get, allowed) => {
+		const source_catalog = {
+			...reviewed, reviewed_held_relations: links,
+			review_coverage: { ...detail, api, get }, navigation_review: groups,
+			reviewed_effects: {
+				distinct: links === 306 ? 49 : 46, may_lock: 18, may_initialize: 18,
+				may_contact_provider: 1, may_archive_pdf: 3,
+				may_record_issuance: links === 306 ? 35 : 33, may_save_before_read: links === 306 ? 3 : 2
+			}
+		};
+		setup({ ...overview, source_catalog });
+		const request = getOfficeCatalog('test-session');
+		if (allowed) expect((await request).source_catalog).toEqual(source_catalog);
+		else await expect(request).rejects.toMatchObject({ status: 403 });
+	});
+
 	it('accepts the excluded-page review strictly as aggregate source counts', async () => {
 		setup({ ...overview, source_catalog: { ...reviewed, navigation_review: groups } });
 		expect((await getOfficeCatalog('test-session')).source_catalog.navigation_review).toEqual(groups);

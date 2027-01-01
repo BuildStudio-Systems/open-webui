@@ -127,6 +127,8 @@
 		outcome: IndexOutcome;
 		label: string;
 		generation: number;
+		action: 'sync' | 'rollback';
+		unread: boolean;
 		allowNext?: boolean;
 	};
 	let pendingNotice: IndexNotice | undefined;
@@ -160,7 +162,7 @@
 	let verificationTimer: number | undefined;
 	let operations: OfficeOperations | undefined;
 	let operationsTimer: number | undefined;
-	let operationsUntil = 0;
+	let operationsDuration = 0;
 	let blurred = false;
 	let focusEpoch = 0;
 	let deployment: OfficeCatalog['source_deployment_status'] = 'unverified';
@@ -191,16 +193,22 @@
 		onDenied();
 	}
 
+	// Short deployment and operations evidence shares the read's start,
+	// not its longer session lifetime. A suspended tab may pause performance.now().
+	function displayElapsed() {
+		if (!display) return Infinity;
+		const elapsed = performance.now() - display.start;
+		const wall = Date.now() - display.wall;
+		return elapsed >= 0 && wall >= 0 ? Math.max(elapsed, wall) : Infinity;
+	}
+
 	function hasTime() {
 		if (closed) return false;
 		if (sessionToken !== localStorage.token) {
 			expire();
 			return false;
 		}
-		if (!display) return true;
-		const elapsed = performance.now() - display.start;
-		const wall = Date.now() - display.wall;
-		if (elapsed >= 0 && wall >= 0 && Math.max(elapsed, wall) < display.duration) return true;
+		if (!display || displayElapsed() < display.duration) return true;
 		expire();
 		return false;
 	}
@@ -210,7 +218,7 @@
 		const lease = { start, wall, duration };
 		display = lease;
 		if (!hasTime()) return false;
-		const left = duration - Math.max(performance.now() - start, Date.now() - wall);
+		const left = duration - displayElapsed();
 		if (!(left >= 1)) {
 			expire();
 			return false;
@@ -233,7 +241,7 @@
 
 	function clearOperations() {
 		window.clearTimeout(operationsTimer);
-		operationsUntil = 0;
+		operationsDuration = 0;
 		operations = undefined;
 	}
 
@@ -246,12 +254,12 @@
 	}
 
 	function resumeOperations() {
-		if (busy || blurred || document.hidden || !document.hasFocus() || operations || !operationsUntil)
+		if (busy || blurred || document.hidden || !document.hasFocus() || operations || !operationsDuration)
 			return;
-		const until = operationsUntil;
+		const valid = displayElapsed() < operationsDuration;
 		clearOperations();
 		// Read back the catalog once. Never replay a write or its confirmation.
-		if (performance.now() < until) void refresh(undefined, undefined, true);
+		if (valid) void refresh(undefined, undefined, true);
 	}
 
 	function hideNotice() {
@@ -283,14 +291,15 @@
 	const denied = (error: unknown) =>
 		error instanceof ThereRequestError && [401, 403, 404].includes(error.status);
 
-	function updateVerification(next: OfficeCatalog, requestedAt: number, signal: AbortSignal) {
-		if (!isCurrent(signal) || snapshot !== next) return;
-		const evidence = officeDeploymentState(next, requestedAt);
+	function updateVerification(next: OfficeCatalog) {
+		if (snapshot !== next || !hasTime()) return;
+		window.clearTimeout(verificationTimer);
+		const evidence = officeDeploymentState(next, 0, displayElapsed());
 		deployment = evidence.status;
 		secondsLeft = Math.ceil(evidence.remaining / 1000);
 		if (evidence.remaining > 0) {
 			verificationTimer = window.setTimeout(
-				() => updateVerification(next, requestedAt, signal),
+				() => updateVerification(next),
 				evidence.remaining % 1000 || 1000
 			);
 		}
@@ -322,6 +331,23 @@
 		}
 	}
 
+	function matchesNotice(notice: IndexNotice, index: OfficeCatalog['index']) {
+		if (index.publication_unverified || index.status === 'damaged') return false;
+		if (index.generation !== notice.generation &&
+			!(notice.allowNext && index.generation === notice.generation + 1)) return false;
+
+		// A failed update, a rejected rollback and a no-change sync can all
+		// leave the generation fixed. The latest operation is not a personal
+		// receipt. Use it only to withhold contradictory notices.
+		const last = index.last_update?.outcome;
+		const failed = index.status === 'failed' || (index.failures ?? 0) > 0 || last === 'failed';
+		if (notice.outcome === 'failed') return failed;
+		if (notice.outcome !== 'applied' && notice.outcome !== 'unchanged') return true;
+		const rollback = notice.action === 'rollback';
+		return !failed && (index.paused === undefined || index.paused === rollback) &&
+			(!last || last === (rollback ? 'restored' : 'synced'));
+	}
+
 	function recheckNotice(next: OfficeCatalog) {
 		hideNotice();
 		const notice = pendingNotice;
@@ -329,20 +355,14 @@
 		const row = notice.system
 			? next.access?.portfolio && next.reviewed_systems?.find((item) => item.system === notice.system)
 			: next;
-		if (!next.access?.inventory || !row || !row.permissions || !row.index) {
-			pendingNotice = undefined;
-			catalogOutcome = false;
-			return;
-		}
-		const generation = row.index.generation;
 		// The write grant can expire independently of permission to read the result.
-		if (generation !== notice.generation && !(notice.allowNext && generation === notice.generation + 1)) {
+		if (!next.access?.inventory || !row || !row.permissions || !row.index || !matchesNotice(notice, row.index)) {
 			pendingNotice = undefined;
 			catalogOutcome = false;
 			return;
 		}
 		// Pin an ambiguous result to the first authorized readback without inferring success.
-		if (notice.allowNext) pendingNotice = { ...notice, generation, allowNext: false };
+		pendingNotice = { ...notice, generation: row.index.generation, allowNext: false, unread: false };
 		if (notice.system) {
 			portfolioNotice = pendingNotice;
 		} else {
@@ -373,7 +393,9 @@
 		)
 			return;
 		if (system) expanded = { ...expanded, [system]: true };
-		if (!polling) clear();
+		// Refresh after a missed first readback retries only the GET. The
+		// original display deadline and hidden result still apply.
+		if (!polling && !(failed && !action && pendingNotice?.unread)) clear();
 		operation = new AbortController();
 		const signal = operation.signal;
 		if (!isCurrent(signal)) return;
@@ -404,7 +426,7 @@
 				}
 				const labels = system ? portfolioMessages : financeMessages;
 				pendingNotice = {
-					system, outcome,
+					system, action, outcome, unread: true,
 					label: labels[outcome === 'applied' ? action : outcome],
 					generation: outcome === 'applied' ? generation + 1 : generation,
 					allowNext: outcome === 'duplicate' || outcome === 'unconfirmed' || outcome === 'conflict'
@@ -423,12 +445,11 @@
 				recheckNotice(next);
 				snapshot = next;
 				failed = false;
-				window.clearTimeout(verificationTimer);
-				updateVerification(next, requestedAt, signal);
+				updateVerification(next);
 				if (status && next.access?.inventory && !document.hidden && isCurrent(signal)) {
-					const remaining = officeOperationsRemaining(status, requestedAt);
+					const remaining = officeOperationsRemaining(status, 0, displayElapsed());
 					if (remaining > 0) {
-						operationsUntil = requestedAt + status.valid_for_ms;
+						operationsDuration = status.valid_for_ms;
 						if (!blurred && focus === focusEpoch && document.hasFocus()) operations = status;
 						operationsTimer = window.setTimeout(clearOperations, remaining);
 					}
@@ -443,7 +464,11 @@
 				window.clearTimeout(verificationTimer);
 				deployment = 'unverified';
 				secondsLeft = 0;
-				// Keep the scoped result private until a read-only poll confirms access again.
+				// A later outage is not a retry of an already displayed operation.
+				if (!pendingNotice?.unread) {
+					pendingNotice = undefined;
+					catalogOutcome = false;
+				}
 				hideNotice();
 				snapshot = null;
 				clearConfirmation();
@@ -464,7 +489,11 @@
 		const restore = (event: PageTransitionEvent) => {
 			if (event.persisted && !snapshot) void refresh();
 		};
-		const checkSession = () => { hasTime(); };
+		const checkSession = () => {
+			if (!hasTime()) return;
+			if (operationsDuration && displayElapsed() >= operationsDuration) clearOperations();
+			if (snapshot && deployment === 'source_version_confirmed') updateVerification(snapshot);
+		};
 		const regainFocus = () => {
 			blurred = false;
 			checkSession();

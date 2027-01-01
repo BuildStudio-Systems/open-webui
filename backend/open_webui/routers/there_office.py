@@ -203,7 +203,7 @@ async def employee_access(request, user, db, *, lock=False):
     return frozenset(rights)
 
 
-async def read_binding(binding, request, user):
+async def read_binding(binding, request, user, *, previous=None):
     from integrations.finance.office_locator.web_binding import WebLogin
 
     identity, deadline = request.state.office_session
@@ -211,7 +211,7 @@ async def read_binding(binding, request, user):
     if (login.id, login.role) != (user.id, user.role):
         reject(403)
     try:
-        return await binding(login)
+        return await binding(login, previous=previous)
     except HTTPException as error:
         reject(403 if error.status_code in (401, 403, 404) else 503)
     except Exception:
@@ -272,7 +272,14 @@ async def employee_context(request, user):
     async def revalidate(db):
         rights = await employee_access(request, user, db, lock=True)
         require_providers()
-        if not native.refresh(await read_binding(binding, request, user)):
+        if not native.valid():
+            reject(403)
+        try:
+            async with asyncio.timeout(native.remaining()) as wait:
+                candidate = await read_binding(binding, request, user, previous=native)
+        except TimeoutError:
+            reject(403)
+        if wait.expired() or not native.refresh(candidate):
             reject(403)
         require_providers()
         return initial & rights

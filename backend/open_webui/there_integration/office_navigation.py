@@ -133,7 +133,7 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
         raise index.SourceFailure('expired_session')
     if result['hits']:
         deadline = min(expires, deadline)
-        remaining = int((deadline - time.time()) * 1000)
+        remaining = int(min(deadline - time.time(), native.remaining()) * 1000)
         if remaining < 1:
             raise index.SourceFailure('expired_session')
         if pending:

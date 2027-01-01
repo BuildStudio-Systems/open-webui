@@ -103,10 +103,13 @@ async def locate(source, native, query, connect, check, finalize):
         # waits, while the exact grant, edition and selected rows remain locked.
         final_deadline = await asyncio.to_thread(source.deployment_deadline, edition)
         web_deadline = await finalize(recheck if keys else None)
+    if not native.valid():
+        return {'status': 'denied', 'hits': []}
+    deadline = min(initial_deadline, final_deadline, native.deadline, web_deadline)
+    if time.time() >= deadline:
+        raise index.SourceFailure('expired_session')
     if result['hits']:
-        if not native.valid():
-            return {'status': 'denied', 'hits': []}
-        deadline = min(expires, initial_deadline, final_deadline, native.deadline, web_deadline)
+        deadline = min(expires, deadline)
         remaining = int((deadline - time.time()) * 1000)
         if remaining < 1:
             raise index.SourceFailure('expired_session')

@@ -262,6 +262,13 @@ export type OfficeCatalogInventory = {
 	reviewed_navigation?: number;
 	held: number;
 	reviewed_held_relations: number;
+	reviewed_effects?: {
+		distinct: number;
+		may_lock: number;
+		may_initialize: number;
+		may_contact_provider: number;
+		may_archive_pdf: number;
+	};
 	executable: number;
 };
 
@@ -365,6 +372,11 @@ export type OfficeCatalog = {
 		cases: 55;
 		samples: 330;
 	};
+	role_validation?: OfficeSearchMetrics & {
+		scope: 'isolated_roles';
+		cases: 36;
+		samples: 216;
+	};
 	validation?: OfficeSearchMetrics & {
 		scope: 'isolated_validation';
 	} & (typeof registeredValidationSizes)[number];
@@ -412,6 +424,15 @@ const validRetrieval = (result: OfficeCatalog['retrieval'], version: string) =>
 		result.cases === 55 &&
 		result.samples === 330 &&
 		result.top3 <= result.samples);
+
+const validRoleValidation = (result: OfficeCatalog['role_validation'], version: string) =>
+	result === undefined ||
+	(result?.scope === 'isolated_roles' &&
+		validSearchMetrics(result, version) &&
+		result.cases === 36 &&
+		result.samples === 216 &&
+		result.top3 <= result.cases &&
+		Object.keys(result).length === 9);
 
 // Validation counts hits per distinct question. Repeats only measure latency.
 const validValidation = (result: OfficeCatalog['validation'], version: string) =>
@@ -698,6 +719,21 @@ const validInventory = (row: OfficeCatalogInventory) =>
 		row.by_channel?.action
 	].every(isCount);
 
+// Count unique flagged endpoints separately because a single GET can have several effects.
+const validReviewedEffects = (row: OfficeCatalogInventory) => {
+	const data = row.reviewed_effects;
+	if (data === undefined) return true;
+	if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 5)
+		return false;
+	const counts = [data.may_lock, data.may_initialize, data.may_contact_provider, data.may_archive_pdf];
+	return (
+		isCount(data.distinct) &&
+		counts.every((n) => isCount(n) && n <= data.distinct) &&
+		data.distinct <= row.reviewed_held_relations &&
+		data.distinct <= counts.reduce((sum, n) => sum + n, 0)
+	);
+};
+
 // The reviewed 576 release is immutable. Only its source-review count can grow.
 const validFinanceSource = (row: OfficeCatalogInventory) =>
 	validInventory(row) &&
@@ -709,6 +745,7 @@ const validFinanceSource = (row: OfficeCatalogInventory) =>
 	(row.reviewed_navigation === undefined || row.reviewed_navigation === 72) &&
 	row.executable === 0 &&
 	row.reviewed_held_relations <= row.held &&
+	validReviewedEffects(row) &&
 	Object.keys(row.by_channel).length === 4 &&
 	row.by_channel.web === 119 &&
 	row.by_channel.api === 1034 &&
@@ -734,6 +771,7 @@ const validCandidates = ({
 		(row.reviewed_navigation === undefined || row.reviewed_navigation === 0) &&
 		row.executable === 0 &&
 		row.reviewed_held_relations === 0 &&
+		row.reviewed_effects === undefined &&
 		Object.keys(row.by_channel).length === 4 &&
 		web === 12 &&
 		api === 22 &&
@@ -828,6 +866,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validReviews(result.reviewed_systems) ||
 		!validRetrieval(result.retrieval, result.source_catalog.version) ||
 		!validValidation(result.validation, result.source_catalog.version) ||
+		!validRoleValidation(result.role_validation, result.source_catalog.version) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
 		!validIndex(result.index, result.source_catalog.navigation_candidates, result.permissions) ||

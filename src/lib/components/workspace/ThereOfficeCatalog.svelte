@@ -599,6 +599,24 @@
 					{$i18n.t('Reviewing a link does not enable API access.')}
 				</p>
 			</div>
+			{#if source.reviewed_effects}
+				{@const effects = source.reviewed_effects}
+				<details class="min-w-0 border-t border-gray-100 pt-3 dark:border-gray-800" data-office-effects>
+					<summary class="cursor-pointer text-sm font-medium">
+						{$i18n.t('Possible effects of opening a page')}
+						<span class="ms-1 tabular-nums">({number.format(effects.distinct)})</span>
+					</summary>
+					<dl class="mt-3 grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
+						{#each [['Acquire a lock', effects.may_lock], ['Create missing records', effects.may_initialize], ['Contact a provider', effects.may_contact_provider], ['Archive a PDF', effects.may_archive_pdf]] as [label, count]}
+							<div class="flex items-baseline justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-850">
+								<dt class={secondary}>{$i18n.t(String(label))}</dt>
+								<dd class="font-medium tabular-nums">{number.format(Number(count))}</dd>
+							</div>
+						{/each}
+					</dl>
+					<p class="mt-2 {secondary}">{$i18n.t('These counts overlap. No API calls are enabled.')}</p>
+				</details>
+			{/if}
 		</article>
 		<article class="space-y-4 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800">
 			<header class="flex flex-wrap items-center justify-between gap-2">
@@ -775,17 +793,20 @@
 				</div>
 			{/if}
 		</article>
-		{#each [snapshot.retrieval, snapshot.validation] as metric}
+		{#each [snapshot.retrieval, snapshot.validation, snapshot.role_validation] as metric}
 			{#if metric}
-				{@const validation = metric.scope === 'isolated_validation'}
+				{@const scoped = metric.scope === 'isolated_roles'}
+				{@const validation = scoped || metric.scope === 'isolated_validation'}
 				{@const denominator = number.format(validation ? metric.cases : metric.samples)}
 				<section
-					data-office-metric={validation ? 'validation' : 'regression'}
+					data-office-metric={scoped ? 'roles' : validation ? 'validation' : 'regression'}
 					class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
 				>
 					<header class="flex flex-wrap items-center justify-between gap-2">
 						<h3 class="text-base font-semibold">
-							{#if validation}
+							{#if scoped}
+								{$i18n.t('Search by role')}
+							{:else if validation}
 								{$i18n.t('Independent hybrid search validation')}
 							{:else}
 								{$i18n.t('Local hybrid search test')} · {$i18n.t('Regression examples')}
@@ -795,10 +816,16 @@
 					</header>
 					<p class={secondary}>
 						{#if validation}
-							{$i18n.t(
-								'Finance {{version}} · Independent synthetic questions across 15 pages with simulated permissions. This is a local test outside production.',
-								{ version: metric.version }
-							)}
+							{#if scoped}
+								{$i18n.t('Finance {{version}} · Six tasks tested with separate accountant and platform administrator permissions. Local test only.', {
+									version: metric.version
+								})}
+							{:else}
+								{$i18n.t(
+									'Finance {{version}} · Independent synthetic questions across 15 pages with simulated permissions. This is a local test outside production.',
+									{ version: metric.version }
+								)}
+							{/if}
 							{$i18n.t(
 								'Hits are counted over {{cases}} questions. p95 is measured over {{samples}} runs.',
 								{

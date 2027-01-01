@@ -9,6 +9,7 @@ import json
 import re
 import time
 from contextvars import Context
+from types import SimpleNamespace
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -38,6 +39,8 @@ class NotDue(Exception):
 
 
 SOURCE_READ_SECONDS = 5
+MAX_HISTORY_GENERATIONS = 2048
+MAX_HISTORY_REFERENCES = 250_000
 _reads = {}
 
 
@@ -274,6 +277,65 @@ async def recent(db, system, generation):
     return rows[:5]
 
 
+async def _history_references(db, system, generation):
+    """Validate the one system's chain in order, with a bounded read/lock budget."""
+    if generation > MAX_HISTORY_GENERATIONS:
+        raise UnconfirmedPublication('history_limit')
+    if not generation:
+        return set(), 0
+    operations = ThereOperation.__table__
+    link = editions.join(publications, sa.and_(
+        publications.c.system == editions.c.system,
+        publications.c.generation == editions.c.generation,
+    )).join(operations, publications.c.operation_id == operations.c.id)
+    query = (
+        sa.select(
+            editions, publications.c.proof, operations.c.id, operations.c.user_id,
+            operations.c.request_id, operations.c.action, operations.c.resource_id,
+            operations.c.state, operations.c.error_code, operations.c.created_at,
+            operations.c.updated_at.label('operation_updated_at'),
+        )
+        .select_from(link)
+        .where(editions.c.system == system)
+        .order_by(editions.c.generation)
+        .limit(generation + 1)
+        .with_for_update(read=True)
+    )
+    references = set()
+    total = seen = 0
+    previous = restored = None
+    rows = await db.stream(query)
+    try:
+        async for row in rows.yield_per(16):
+            seen += 1
+            if row.generation != seen or seen > generation:
+                raise UnconfirmedPublication('unconfirmed_publication')
+            validate(row)
+            total += len(row.manifest)
+            if total > MAX_HISTORY_REFERENCES:
+                raise UnconfirmedPublication('history_limit')
+            receipt = SimpleNamespace(
+                id=row.id, user_id=row.user_id, request_id=row.request_id, action=row.action,
+                resource_id=row.resource_id, state=row.state, error_code=row.error_code,
+                created_at=row.created_at, updated_at=row.operation_updated_at, proof=row.proof,
+            )
+            _check_publication(row, receipt)
+            if row.delta != difference(previous.manifest if previous is not None else {}, row.manifest):
+                raise SourceFailure('invalid_difference')
+            if receipt.action == 'office.catalog.rollback' and (
+                restored is None or previous is None or restored.digest == previous.digest
+                or restored.digest != row.digest or not same_release(restored, previous)
+            ):
+                raise UnconfirmedPublication('unconfirmed_publication')
+            references.update(row.manifest.items())
+            restored, previous = previous, row
+    finally:
+        await rows.close()
+    if seen != generation:
+        raise UnconfirmedPublication('unconfirmed_publication')
+    return references, total
+
+
 def same_release(row, source):
     return (
         (row.system, row.revision, row.registry) == (source.system, source.revision, source.registry)
@@ -349,8 +411,8 @@ async def describe(db, source, *, offline=False):
     pending = {}
     if version:
         try:
-            await verify_publications(db, versions, lock=True)
-            await verify_documents(db, version)
+            references, _ = await _history_references(db, source.system, current.generation)
+            await _verify_history_documents(db, source.system, references)
         except UnconfirmedPublication:
             pending['publication_unverified'] = True
             status = 'damaged'
@@ -361,13 +423,6 @@ async def describe(db, source, *, offline=False):
         and versions[0].digest != versions[1].digest
         and same_release(versions[1], source) and same_release(versions[0], source)
     )
-    if rollback_eligible:
-        try:
-            await verify_documents(db, versions[1])
-        except SourceFailure:
-            # Reject a damaged target before offering it. The write path still
-            # verifies the entire previous manifest under locks at commit time.
-            rollback_eligible = False
     # Compare the checked source to the active edition, independently of
     # the historical change that last produced this generation.
     receipt = None if status == 'damaged' else await _last_update(db, source.system, current, version)
@@ -392,7 +447,7 @@ async def describe(db, source, *, offline=False):
                 'version': row.version,
                 'updated_at': row.updated_at,
                 'matches_source': (
-                    not offline and 'publication_unverified' not in pending and row.digest == source.digest
+                    not offline and status != 'damaged' and row.digest == source.digest
                 ),
                 **row.delta,
             }
@@ -445,6 +500,34 @@ async def verify_documents(db, version, *, keys=None, lock=False):
         raise SourceFailure('missing_document')
 
 
+async def _verify_history_documents(db, system, references, *, repair=None, lock=False):
+    """Verify each historical (item, digest) only once, even if many editions reuse it."""
+    records = sorted(references)
+    postgres = db.get_bind().dialect.name == 'postgresql'
+    payload = documents.c.payload
+    if postgres:
+        # Verify on the database server instead of transferring historical bodies.
+        payload = sa.func.pg_catalog.encode(
+            sa.func.pg_catalog.sha256(sa.func.pg_catalog.convert_to(payload, 'UTF8')), 'hex',
+        )
+    batch_size = 512 if postgres else 250
+    for start in range(0, len(records), batch_size):
+        batch = set(records[start : start + batch_size])
+        query = sa.select(documents.c.item, documents.c.digest, payload.label('observed')).where(
+            documents.c.system == system,
+            sa.tuple_(documents.c.item, documents.c.digest).in_(sorted(batch)),
+        )
+        if lock:
+            query = query.with_for_update(read=True)
+        for row in await db.execute(query):
+            actual = row.observed if postgres or type(row.observed) is not str else fingerprint(row.observed)
+            if actual != row.digest:
+                raise SourceFailure('invalid_document')
+            batch.remove((row.item, row.digest))
+        if any(repair is None or repair.get(item) != digest for item, digest in batch):
+            raise SourceFailure('missing_document')
+
+
 def _source_manifest(system, source):
     """Use the same immutable, complete source for sync and rollback eligibility."""
     from integrations.knowledge_catalog.source import Document, Edition
@@ -493,14 +576,15 @@ async def _ingest(db, system, source, manifest):
 
 async def _verified_history(db, system, current):
     rows = await recent(db, system, current.generation)
-    await verify_publications(db, rows, lock=True)
-    return rows
+    references, total = await _history_references(db, system, current.generation)
+    return rows, references, total
 
 
-async def _prepare(db, system, source, current, rollback, recent_versions=None):
+async def _prepare(db, system, source, current, rollback, history=None):
     manifest = _source_manifest(system, source)
-    if recent_versions is None:
-        recent_versions = await _verified_history(db, system, current)
+    recent_versions, references, total = (
+        history if history is not None else await _verified_history(db, system, current)
+    )
     if rollback:
         if current.generation <= 1:
             raise Conflict()
@@ -511,17 +595,22 @@ async def _prepare(db, system, source, current, rollback, recent_versions=None):
             raise Conflict()
         manifest = previous.manifest
         digest = previous.digest
-        await verify_documents(db, recent_versions[0], lock=True)
-        await verify_documents(db, previous, lock=True)
+        await _verify_history_documents(db, system, references, lock=True)
     else:
-        await _ingest(db, system, source, manifest)
+        await _verify_history_documents(db, system, references, repair=manifest, lock=True)
         digest = source.digest
     old = recent_versions[0] if recent_versions else None
+    generation = current.generation + 1
+    if (old is None or old.digest != digest) and (
+        generation > MAX_HISTORY_GENERATIONS or total + len(manifest) > MAX_HISTORY_REFERENCES
+    ):
+        raise SourceFailure('history_limit')
+    if not rollback:
+        await _ingest(db, system, source, manifest)
     if old and old.digest == digest:
         return current.generation
     before = old.manifest if old else {}
     delta = difference(before, manifest)
-    generation = current.generation + 1
     await db.execute(
         sa.insert(editions).values(
             system=system,

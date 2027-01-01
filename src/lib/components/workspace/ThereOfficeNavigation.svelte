@@ -120,7 +120,7 @@
 			disabled={busy}
 			autocomplete="off"
 			spellcheck={false}
-			maxlength="160"
+			maxlength="256"
 			required
 		/>
 		<button

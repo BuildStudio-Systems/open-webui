@@ -34,7 +34,7 @@ class ChangeForm(BaseModel):
 
 class LocateForm(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    query: str = Field(strict=True, min_length=1, max_length=160)
+    query: str = Field(strict=True, min_length=1, max_length=256)
 
 
 def reject(status):
@@ -253,8 +253,9 @@ async def employee_context(request, user):
             reject(403)
         await current_user(request, user)
         require_providers()
-        if not native.valid():
+        if not await native.finish():
             reject(403)
+        require_providers()
         return check_deadline(request)
 
     return native, revalidate, finalize

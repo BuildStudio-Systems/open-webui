@@ -24,7 +24,8 @@ const source = {
 	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
 	navigation_candidates: 90,
 	held: 1140,
-	reviewed_held_relations: 171,
+	reviewed_held_relations: 183,
+	reviewed_effects: { distinct: 11, may_lock: 8, may_initialize: 8, may_contact_provider: 1, may_archive_pdf: 2 },
 	reviewed_navigation: 72,
 	executable: 0
 };
@@ -38,7 +39,7 @@ const overview = {
 	candidate_catalogs: [
 		{
 			...source, version: '586', catalog_status: 'candidate', total: 51, held: 51,
-			navigation_candidates: 0, reviewed_held_relations: 0, reviewed_navigation: 0,
+			navigation_candidates: 0, reviewed_held_relations: 0, reviewed_navigation: 0, reviewed_effects: undefined,
 			by_channel: { web: 12, api: 22, protocol: 12, action: 5 }
 		}
 	],
@@ -872,6 +873,16 @@ describe('THERE business catalog', () => {
 		{ reviewed_navigation: 73 },
 		{ reviewed_navigation: null },
 		{ reviewed_navigation: false },
+		{ reviewed_effects: null },
+		{ reviewed_effects: {} },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 7 } },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 21 } },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 184, may_lock: 184 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_initialize: false } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_lock: -1 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_archive_pdf: 1.5 } },
+		{ reviewed_effects: { ...source.reviewed_effects, may_contact_provider: '1' } },
+		{ reviewed_effects: { ...source.reviewed_effects, route: '/private' } },
 		{ reviewed_held_relations: 1141 },
 		{ executable: 1 },
 		{ by_channel: { ...source.by_channel, web: 120, api: 1033 } },
@@ -922,6 +933,7 @@ describe('THERE business catalog', () => {
 		{ reviewed_navigation: 1 },
 		{ executable: 1 },
 		{ reviewed_held_relations: 1 },
+		{ reviewed_effects: source.reviewed_effects },
 		{ by_channel: { ...candidate.by_channel, api: 23 } },
 		{ by_channel: { ...candidate.by_channel, web: 11, protocol: 13 } },
 		{ by_channel: { ...candidate.by_channel, api: 21, action: 6 } },
@@ -982,6 +994,30 @@ describe('THERE business catalog', () => {
 		top3: 24,
 		p95_ms: 2.345
 	};
+
+	const roleCheck = { ...validation, scope: 'isolated_roles', cases: 36, samples: 216, top1: 29, top3: 35 };
+
+	it('separates role-specific results from broad coverage', async () => {
+		setup({ ...overview, retrieval, validation, role_validation: roleCheck });
+		const result = await getOfficeCatalog('test-session');
+		expect(result.role_validation).toEqual(roleCheck);
+		expect(result.validation).toEqual(validation);
+	});
+
+	it.each([
+		{ scope: 'isolated_validation' },
+		{ cases: 45, samples: 270 },
+		{ samples: 36 },
+		{ top3: 37 },
+		{ top1: 36 },
+		{ top1: true },
+		{ version: '586' },
+		{ p95_ms: -1 },
+		{ question: 'private' }
+	])('rejects an inconsistent role-specific metric', async (patch) => {
+		setup({ ...overview, role_validation: { ...roleCheck, ...patch } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
 
 	it('keeps independent question hits separate from repeated regression runs', async () => {
 		for (const metrics of [

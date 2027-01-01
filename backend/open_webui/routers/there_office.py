@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import Context
 from threading import BoundedSemaphore
+from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -101,13 +102,24 @@ def session_time(request):
     previous = getattr(request.state, 'office_checked_at', now)
     if type(now) not in (int, float) or not 0 < previous <= now < 2**53:
         reject(403)
+    tick = monotonic()
+    last, effective = getattr(request.state, 'office_clock', (tick, now))
+    if not last <= tick:
+        reject(403)
+    effective = max(now, effective + (tick - last))
     request.state.office_checked_at = now
+    request.state.office_clock = (tick, effective)
+    session = getattr(request.state, 'office_session', None)
+    if session is not None and effective >= session[1]:
+        reject(403)
     return now
 
 
 def remember_session(request, identity, deadline):
     # Short-lived request state only. Never persist the token or identity in the response.
     if type(deadline) is not int or not session_time(request) < deadline < 2**53:
+        reject(403)
+    if request.state.office_clock[1] >= deadline:
         reject(403)
     current = (identity, deadline)
     if getattr(request.state, 'office_session', current) != current:
@@ -117,10 +129,10 @@ def remember_session(request, identity, deadline):
 
 
 def check_deadline(request):
-    end = request.state.office_session[1]
-    if session_time(request) >= end:
-        reject(403)
-    return end
+    now = session_time(request)
+    # Return only the remaining display interval in wall-clock coordinates.
+    # The exact owner deadline stays unchanged for identity comparisons.
+    return now + (request.state.office_session[1] - request.state.office_clock[1])
 
 
 async def systems_session(request, user, token):
@@ -244,12 +256,22 @@ def employee_providers(request):
     return binding, require_providers
 
 
+def require_timely_read(wait):
+    # A reader may catch cancellation or finish before the timer callback
+    # gets a chance to run. Neither case makes a late identity current.
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+    if wait.expired() or asyncio.get_running_loop().time() >= wait.when():
+        reject(503)
+
+
 async def session_after_proof(request, user):
     # Release attestation can block independently of Web logout or role changes.
     # Recheck the same login under the existing delivery deadline and locks.
     try:
-        async with asyncio.timeout(PROOF_READ_SECONDS):
+        async with asyncio.timeout(PROOF_READ_SECONDS) as wait:
             await current_user(request, user)
+        require_timely_read(wait)
     except TimeoutError:
         reject(503)
 
@@ -289,6 +311,7 @@ async def employee_context(request, user):
         # any Web logout or provider replacement during the Finance wait.
         await current_user(request, user)
         require_providers()
+        deployment.remaining()
         if not await native.confirm_assignment(receipt):
             reject(403)
         await current_user(request, user)
@@ -299,6 +322,8 @@ async def employee_context(request, user):
         require_providers()
         await session_after_proof(request, user)
         require_providers()
+        deployment.remaining()
+        check_deadline(request)
         if not await native.finish():
             reject(403)
         require_providers()
@@ -328,6 +353,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
             await confirm_deployment(deployment)
             async with get_async_db() as db:
                 await office_navigation.active(db, edition, lock=True)
+                deployment.remaining()
                 await revalidate(db)
                 await confirm_deployment(deployment)
                 final, _ = await finalize(deployment, unlocked=db.get_bind().dialect.name == 'sqlite')
@@ -336,6 +362,7 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
                 reject(503)
             if not native.valid():
                 reject(403)
+            deployment.remaining()
             return {'available': True}
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
@@ -360,6 +387,12 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
         reject(503)
     if result['status'] == 'denied':
         reject(403)
+    check_deadline(request)
+    if result['hits']:
+        left = int((request.state.office_session[1] - request.state.office_clock[1]) * 1000)
+        if left < 1:
+            reject(403)
+        result['valid_for_ms'] = min(left, result['valid_for_ms'])
     return result
 
 
@@ -429,8 +462,10 @@ async def confirm_deployment(recheck):
         raise
     future.add_done_callback(lambda _: _PROOF_SLOTS.release())
     try:
-        async with asyncio.timeout(PROOF_READ_SECONDS):
-            return await asyncio.wrap_future(future)
+        async with asyncio.timeout(PROOF_READ_SECONDS) as wait:
+            result = await asyncio.wrap_future(future)
+        require_timely_read(wait)
+        return result
     except TimeoutError:
         reject(503)
 

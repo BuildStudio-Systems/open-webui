@@ -88,13 +88,18 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
             session.expires, session.received_at + 30, session.catalog_verified_at + 300,
             session.catalog_received_at + 300,
         )
+        deployment.remaining()
         recheck = native.prepare_release(session, keys)
         return callable(recheck)
+
+    def resolve():
+        deployment.remaining()
+        return native.request()
 
     result = await asyncio.to_thread(
         locator.locate,
         {'query': query},
-        native.request,
+        resolve,
         confirm_release=confirm,
     )
     # Commit an intent receipt before taking delivery locks. The guide
@@ -116,6 +121,7 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
         keys = tuple(hit['id'] for hit in result['hits'])
         if generation != await active(db, edition, lock=True, keys=keys):
             raise index.SourceFailure('index_changed')
+        deployment.remaining()
         rights = await check(db)
         if keys and not callable(recheck):
             return {'status': 'denied', 'hits': []}
@@ -131,9 +137,10 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
     deadline = min(native.deadline, web_deadline)
     if time.time() >= deadline:
         raise index.SourceFailure('expired_session')
+    proof_left = deployment.remaining()
     if result['hits']:
         deadline = min(expires, deadline)
-        remaining = int(min(deadline - time.time(), native.remaining()) * 1000)
+        remaining = int(min(deadline - time.time(), native.remaining(), proof_left) * 1000)
         if remaining < 1:
             raise index.SourceFailure('expired_session')
         if pending:

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import i18n from '$lib/i18n';
-	import { locateOfficePage, ThereRequestError, type OfficeMatches } from '$lib/apis/there';
+	import { locateOfficePage, officeNavigationClock, ThereRequestError, type OfficeMatches } from '$lib/apis/there';
 
 	export let onDenied: () => void;
 	let query = '';
@@ -11,6 +11,8 @@
 	let busy = false;
 	let notice = '';
 	let expiry: number | undefined;
+	let active: (() => number) | undefined;
+	let closed = false;
 	let language: 'zh' | 'en' | 'ja';
 	$: language = $i18n.language?.startsWith('ja')
 		? 'ja'
@@ -20,6 +22,7 @@
 
 	function clear() {
 		current?.abort();
+		active = undefined;
 		window.clearTimeout(expiry);
 		matches = null;
 		query = '';
@@ -28,6 +31,8 @@
 	}
 
 	function deny() {
+		if (closed) return;
+		closed = true;
 		clear();
 		onDenied();
 	}
@@ -38,47 +43,82 @@
 	}
 
 	function live(signal: AbortSignal) {
-		if (signal.aborted || document.hidden) return false;
+		if (closed || signal.aborted || document.hidden) return false;
 		if (session === localStorage.token) return true;
 		deny();
 		return false;
 	}
 
-	async function search(copy?: string) {
-		if (busy || document.hidden) return;
-		if (copy && (!matches || matches.expires <= performance.now())) return expire();
+	// A normal lookup has a separate client deadline. A copy must also
+	// finish the second lookup before the selected result expires.
+	function arm(signal: AbortSignal, remaining: () => number) {
+		window.clearTimeout(expiry);
+		if (!live(signal)) return false;
+		active = remaining;
+		const left = remaining();
+		if (!left) {
+			expire();
+			return false;
+		}
+		expiry = window.setTimeout(() => {
+			if (!signal.aborted && active === remaining) expire();
+		}, left);
+		return true;
+	}
+
+	function checkTime() {
+		if (active && !active()) {
+			expire();
+			return false;
+		}
+		return true;
+	}
+
+	async function search(selection?: OfficeMatches['hits'][number]) {
+		if (closed || busy || document.hidden) return;
+		if (selection && !matches?.hits.includes(selection)) return;
+		const prior = selection ? matches?.remaining : undefined;
+		const copy = selection?.entry;
 		const text = copy ?? query.trim();
 		if (!text) return;
+		if (prior && !prior()) return expire();
 		clear();
 		current = new AbortController();
 		const signal = current.signal;
-		if (!live(signal)) return;
+		const clock = officeNavigationClock();
+		if (!arm(signal, () => Math.min(clock(15_000), prior?.() ?? Infinity))) return;
 		busy = true;
 		try {
 			const result = await locateOfficePage(session, text, signal);
-			if (!live(signal)) return;
+			if (!live(signal) || !checkTime()) return;
 			if (copy && (result.status !== 'located' || result.hits[0]?.entry !== copy)) return deny();
 			if (!result.hits.length) {
+				clear();
 				notice = 'No available page matched. Try a different term.';
 				return;
 			}
-			const remaining = result.expires - performance.now();
-			if (remaining <= 0) return expire();
-			expiry = window.setTimeout(expire, remaining);
+			if (prior) {
+				// Intersect the two deadlines without retaining previous responses.
+				const copyClock = officeNavigationClock();
+				const left = Math.min(prior(), result.remaining());
+				result.remaining = () => copyClock(left);
+			}
+			if (!arm(signal, result.remaining)) return;
 			matches = result;
 			if (copy) {
 				try {
 					await navigator.clipboard.writeText(copy);
-					if (live(signal)) notice = 'Page path copied';
+					if (live(signal) && checkTime()) notice = 'Page path copied';
 				} catch {
-					if (live(signal)) notice = 'Copy failed. Select the path to copy it.';
+					if (live(signal) && checkTime()) notice = 'Copy failed. Select the path to copy it.';
 				}
 			}
 		} catch (error) {
-			if (!live(signal)) return;
+			if (!live(signal) || !checkTime()) return;
 			if (error instanceof ThereRequestError && [401, 403, 404].includes(error.status)) {
 				deny();
 			} else {
+				clear();
 				notice = 'Page lookup is unavailable. Try again later.';
 			}
 		} finally {
@@ -94,6 +134,7 @@
 		// Session replacement in this tab does not fire a storage event.
 		const checkSession = () => {
 			if (session !== localStorage.token) deny();
+			else checkTime();
 		};
 		const sessionCheck = window.setInterval(checkSession, 1000);
 		window.addEventListener('pagehide', clear);
@@ -103,6 +144,7 @@
 		window.addEventListener('blur', clear);
 		document.addEventListener('visibilitychange', clear);
 		return () => {
+			closed = true;
 			clear();
 			window.clearInterval(sessionCheck);
 			window.removeEventListener('pagehide', clear);
@@ -125,7 +167,9 @@
 			class="min-w-0 flex-1 rounded-xl border border-gray-200 bg-transparent px-3 py-2 dark:border-gray-700"
 			bind:value={query}
 			on:input={() => {
+				if (busy) return clear();
 				window.clearTimeout(expiry);
+				active = undefined;
 				matches = null;
 				notice = '';
 			}}
@@ -166,7 +210,7 @@
 						type="button"
 						class="rounded-xl border border-gray-200 px-3 py-2 hover:bg-gray-50 disabled:opacity-40 dark:border-gray-700 dark:hover:bg-gray-800"
 						disabled={busy}
-						on:click={() => search(hit.entry)}
+						on:click={() => search(hit)}
 					>
 						{$i18n.t('Copy page path')}
 					</button>

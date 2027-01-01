@@ -167,6 +167,47 @@ describe('Finance employee navigation', () => {
 		await expect(locate()).rejects.toMatchObject({ status: 403 });
 	});
 
+	it.each([0.5, 201.5, -1, true, '100', null])('rejects malformed navigation time %s', async (valid_for_ms) => {
+		setup({ ...result, valid_for_ms });
+		await expect(locate()).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([[0, 20_000], [20_000, 20_000], [-1, 1], [1, -1]])(
+		'rejects an elapsed or regressed navigation clock (%i, %i)',
+		async (elapsed, wallElapsed) => {
+			setup(result);
+			const tick = vi.spyOn(performance, 'now').mockReturnValueOnce(100).mockReturnValue(100 + elapsed);
+			const wall = vi.spyOn(Date, 'now').mockReturnValueOnce(100).mockReturnValue(100 + wallElapsed);
+			try {
+				await expect(locate()).rejects.toMatchObject({ status: 403 });
+			} finally {
+				tick.mockRestore();
+				wall.mockRestore();
+			}
+		}
+	);
+
+	it.each(['elapsed', 'wall'])('expires permanently when the %s clock regresses mid-display', async (which) => {
+		setup(result);
+		const tick = vi.spyOn(performance, 'now').mockReturnValue(100);
+		const wall = vi.spyOn(Date, 'now').mockReturnValue(100);
+		try {
+			const page = await locate();
+			tick.mockReturnValue(101);
+			wall.mockReturnValue(104);
+			expect(page.remaining()).toBe(19996);
+			if (which === 'elapsed') tick.mockReturnValue(100);
+			else wall.mockReturnValue(103);
+			expect(page.remaining()).toBe(0);
+			tick.mockReturnValue(106);
+			wall.mockReturnValue(106);
+			expect(page.remaining()).toBe(0);
+		} finally {
+			tick.mockRestore();
+			wall.mockRestore();
+		}
+	});
+
 	it('rejects a lease spent in transit', async () => {
 		const clock = vi.spyOn(performance, 'now').mockReturnValueOnce(100).mockReturnValue(21000);
 		try {

@@ -196,7 +196,7 @@ type NavigationReply = {
 export type OfficeMatches = {
 	status: NavigationReply['status'];
 	hits: OfficePage[];
-	expires: number;
+	remaining: () => number;
 };
 
 const validPageLabel = (label: string) =>
@@ -205,12 +205,33 @@ const validPageLabel = (label: string) =>
 	label.length <= 160 &&
 	!/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label);
 
+// Account for time in transit, including sleep on platforms whose performance
+// clock pauses. A regressing clock invalidates this result permanently.
+export function officeNavigationClock() {
+	const start = performance.now();
+	const wall = Date.now();
+	let lastTick = start;
+	let lastWall = wall;
+	let invalid = false;
+	return (duration: number) => {
+		const tick = performance.now();
+		const now = Date.now();
+		if (invalid || !(tick >= lastTick && now >= lastWall)) {
+			invalid = true;
+			return 0;
+		}
+		lastTick = tick;
+		lastWall = now;
+		return Math.max(0, Math.floor(duration - Math.max(tick - start, now - wall)));
+	};
+}
+
 export async function locateOfficePage(
 	token: string,
 	query: string,
 	signal: AbortSignal
 ): Promise<OfficeMatches> {
-	const started = performance.now();
+	const clock = officeNavigationClock();
 	const result = await request<NavigationReply>(token, '/office/locate', {
 		method: 'POST',
 		body: JSON.stringify({ query }),
@@ -218,6 +239,7 @@ export async function locateOfficePage(
 		signal
 	});
 	if (
+		signal.aborted ||
 		result?.version !== '576' ||
 		result.stage !== 'released_source_catalog' ||
 		result.executable !== false ||
@@ -228,15 +250,13 @@ export async function locateOfficePage(
 		result.hits.length > 3
 	)
 		throw new ThereRequestError(403, 'Navigation unavailable');
-	if (!result.hits.length) return { status: 'unavailable', hits: [], expires: 0 };
+	if (!result.hits.length) return { status: 'unavailable', hits: [], remaining: () => 0 };
 	const lease = result.valid_for_ms;
 	if (
 		typeof lease !== 'number' ||
-		!Number.isFinite(lease) ||
+		!Number.isSafeInteger(lease) ||
 		lease <= 0 ||
-		lease > 30_000 ||
-		started + lease <= performance.now() ||
-		signal.aborted
+		lease > 30_000
 	)
 		throw new ThereRequestError(403, 'Navigation unavailable');
 	const hits = result.hits.map((row) => {
@@ -264,7 +284,9 @@ export async function locateOfficePage(
 		}
 		return page;
 	});
-	return { status: result.status, hits, expires: started + lease };
+	const remaining = () => clock(lease);
+	if (!remaining()) throw new ThereRequestError(403, 'Navigation unavailable');
+	return { status: result.status, hits, remaining };
 }
 
 export type OfficeCatalogInventory = {

@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 SYSTEM = 'finance'
 AUTOMATIC = 'service:there-office-sync'
 PROOF_READ_SECONDS = 1.5
+EMPLOYEE_READ_SECONDS = 8
 _PROOF_READERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix='office-release')
 _PROOF_SLOTS = BoundedSemaphore(2)
 
@@ -238,13 +239,26 @@ def employee_providers(request):
     attestation = getattr(source, 'attest', None)
     if not callable(binding):
         reject(404)
-    if getattr(source, 'linked_provider', binding) is not binding:
+    # A direct adapter may lack these fields. Removing a field from a
+    # registered adapter must never turn it into an implicit direct one.
+    absent = object()
+    linked = getattr(source, 'linked_provider', absent)
+    owner = getattr(source, 'release_owner', absent)
+    directory = getattr(request.app.state, 'office_directory', absent)
+    registration = getattr(request.app.state, 'office_registration', absent)
+    if linked is not absent and linked is not binding:
+        reject(403)
+    if owner is not absent and owner is not release_owner:
         reject(403)
 
     def require_providers():
         if (
             source is None or source is not getattr(request.app.state, 'office_source', None)
             or binding is not getattr(request.app.state, 'office_binding', None)
+            or getattr(source, 'linked_provider', absent) is not linked
+            or getattr(source, 'release_owner', absent) is not owner
+            or getattr(request.app.state, 'office_directory', absent) is not directory
+            or getattr(request.app.state, 'office_registration', absent) is not registration
         ):
             reject(403)
         if (
@@ -291,11 +305,22 @@ async def employee_context(request, user):
         reject(403)
     require_providers()
 
-    async def revalidate(db):
+    async def revalidate(db, edition, deployment, *, expected=None, keys=()):
+        # Keep the writer's head-before-grant lock order. An invalid head
+        # must not reveal index state to a newly revoked login.
+        try:
+            snapshot, selected = await office_navigation.publication_snapshot(db, edition, lock=True)
+        except index.SourceFailure:
+            await employee_access(request, user, db, lock=True)
+            raise
+        deployment.remaining()
         rights = await employee_access(request, user, db, lock=True)
         require_providers()
         if not native.valid():
             reject(403)
+        if expected is not None and expected != selected:
+            raise index.SourceFailure('index_changed')
+        deployment.remaining()
         try:
             async with asyncio.timeout(native.remaining()) as wait:
                 candidate = await read_binding(binding, request, user, previous=native)
@@ -304,7 +329,12 @@ async def employee_context(request, user):
         if wait.expired() or not native.refresh(candidate):
             reject(403)
         require_providers()
-        return initial & rights
+        if keys:
+            deployment.remaining()
+            await index.verify_documents(db, snapshot, keys=keys, lock=True)
+            require_providers()
+        deployment.remaining()
+        return initial & rights, selected
 
     async def finalize(deployment, receipt=None, *, db, edition, selected, keys=()):
         # Reconfirm Finance after slow Web and directory checks, then refuse
@@ -351,23 +381,21 @@ async def employee_context(request, user):
             require_providers()
         return min(deadline, check_deadline(request)), rights
 
-    return native, revalidate, finalize, initial
+    return native, revalidate, finalize, initial, require_providers
 
 
 @router.get('/navigation')
 async def navigation(request: Request, user=Depends(get_verified_user)):
     """Availability only. No Finance route, lease or identity is returned here."""
     try:
-        async with asyncio.timeout(8):
-            native, revalidate, finalize, _ = await employee_context(request, user)
+        async with asyncio.timeout(EMPLOYEE_READ_SECONDS) as wait:
+            native, revalidate, finalize, _, require_providers = await employee_context(request, user)
             source = request.app.state.office_source
             edition = await index.metadata(source)
             deployment = source.deployment_check(edition)
             await confirm_deployment(deployment)
             async with get_async_db() as db:
-                selected = await office_navigation.publication(db, edition, lock=True)
-                deployment.remaining()
-                await revalidate(db)
+                _, selected = await revalidate(db, edition, deployment)
                 await confirm_deployment(deployment)
                 final, _ = await finalize(deployment, db=db, edition=edition, selected=selected)
             check_deadline(request)
@@ -376,7 +404,9 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
             if not native.valid():
                 reject(403)
             deployment.remaining()
-            return {'available': True}
+        require_timely_read(wait)
+        require_providers()
+        return {'available': True}
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
 
@@ -384,9 +414,9 @@ async def navigation(request: Request, user=Depends(get_verified_user)):
 @router.post('/locate')
 async def locate(request: Request, form: LocateForm, user=Depends(get_verified_user)):
     try:
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(EMPLOYEE_READ_SECONDS) as wait:
             # The trusted middleware maps this request to its native Finance session.
-            native, revalidate, finalize, initial = await employee_context(request, user)
+            native, revalidate, finalize, initial, require_providers = await employee_context(request, user)
             result = await office_navigation.locate(
                 request.app.state.office_source,
                 native,
@@ -396,6 +426,8 @@ async def locate(request: Request, form: LocateForm, user=Depends(get_verified_u
                 finalize,
                 read_proof=confirm_deployment, initial_rights=initial,
             )
+        require_timely_read(wait)
+        require_providers()
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
     if result['status'] == 'denied':

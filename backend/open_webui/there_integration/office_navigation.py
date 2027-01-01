@@ -20,15 +20,20 @@ audit = sa.table(
 )
 
 
-async def publication(db, edition, *, lock=False, keys=()):
+async def publication_snapshot(db, edition, *, lock=False):
     """Keep the receipt internal. Generation and content alone cannot identify a restored publication."""
     head = await index.state(db, 'finance', lock=lock)
     snapshot, proof = await index.published_snapshot(db, 'finance', head.generation, lock=lock)
     if not snapshot or head.failures or snapshot.digest != edition.digest:
         raise index.SourceFailure('unconfirmed_index')
+    return snapshot, (head.generation, proof)
+
+
+async def publication(db, edition, *, lock=False, keys=()):
+    snapshot, selected = await publication_snapshot(db, edition, lock=lock)
     if keys:
         await index.verify_documents(db, snapshot, keys=keys, lock=lock)
-    return head.generation, proof
+    return selected
 
 
 async def active(db, edition, *, lock=False, keys=()):
@@ -125,12 +130,9 @@ async def locate(source, native, query, connect, check, finalize, *, read_proof,
             raise index.SourceFailure('guide_audit_unavailable') from None
     async with connect() as db:
         keys = tuple(hit['id'] for hit in result['hits'])
-        if selected != await publication(db, edition, lock=True, keys=keys):
-            raise index.SourceFailure('index_changed')
-        deployment.remaining()
-        rights = await check(db)
         if keys and not callable(recheck):
             return {'status': 'denied', 'hits': []}
+        rights, _ = await check(db, edition, deployment, expected=selected, keys=keys)
         # Recheck the one existing receipt after the deployment and identity
         # waits, while the exact grant, edition and selected rows remain locked.
         await read_proof(deployment)

@@ -89,16 +89,16 @@ class _RecoveryRead:
         self.timer = asyncio.timeout_at(start + (window.expires_at - self.last))
 
     def check(self):
+        # Let the enclosing timeout translate its own cancellation on exit.
+        # If the caller also cancelled, preserve that request across expiry.
+        if asyncio.current_task().cancelling() > int(self.timer.expired()):
+            raise asyncio.CancelledError
         tick = self.loop.time()
         now = _authorize(self.window)
         remaining = self.window.expires_at - now
         until = min(self.timer.when(), tick + remaining)
         if now < self.last or self.timer.expired() or self.loop.time() >= until:
             raise index.SourceFailure('inactive_recovery_window')
-        # A reader might return normally after intercepting caller
-        # cancellation. Never issue another read or accept a late receipt.
-        if asyncio.current_task().cancelling():
-            raise asyncio.CancelledError
         if until < self.timer.when():
             self.timer.reschedule(until)
         self.last = now
@@ -125,11 +125,16 @@ async def cluster_id(db):
     return index.fingerprint('there-office-pg:' + identifier)
 
 
-async def _require_ungranted(db):
+async def _require_ungranted(db, run):
     # A verifier seeing only a filtered subset cannot attest the absence of grants.
-    if await db.scalar(sa.text("SELECT pg_catalog.row_security_active('access_grant'::regclass)")) is not False:
+    run.check()
+    filtered = await db.scalar(sa.text("SELECT pg_catalog.row_security_active('access_grant'::regclass)"))
+    run.check()
+    if filtered is not False:
         raise index.SourceFailure('unverified_catalog_grants')
-    if await db.scalar(sa.select(sa.exists().where(AccessGrant.resource_type == 'there_office'))) is not False:
+    granted = await db.scalar(sa.select(sa.exists().where(AccessGrant.resource_type == 'there_office')))
+    run.check()
+    if granted is not False:
         raise index.SourceFailure('restored_catalog_grants')
 
 
@@ -220,7 +225,7 @@ async def _history(db, stream, heads, run):
                 or row.delta != index.difference(previous.get(name, {}), row.manifest)
             ):
                 raise index.SourceFailure('inconsistent_catalog_history')
-            await index.verify_documents(db, row)
+            await index.verify_documents(db, row, check_read=run.check)
             generations[name] = row.generation
             releases[name] = dict(version=row.version, revision=row.revision, registry=row.registry, digest=row.digest)
             previous[name] = row.manifest
@@ -347,6 +352,32 @@ async def _receipts(db, stream, heads, run):
     return receipts, events
 
 
+async def _read_heads(db, run):
+    """The five heads include retry/pause state, even without a new generation."""
+    run.check()
+    rows = (await db.execute(sa.select(index.head).order_by(index.head.c.system).limit(6))).all()
+    run.check()
+    if tuple(row.system for row in rows) != SYSTEMS:
+        raise index.SourceFailure('unexpected_catalog_heads')
+    for row in rows:
+        if (
+            type(row.generation) is not int
+            or type(row.paused) is not bool
+            or type(row.failures) is not int
+            or type(row.next_check) is not int
+            or (row.retry_at is not None and type(row.retry_at) is not int)
+        ):
+            raise index.SourceFailure('invalid_head')
+    return rows
+
+
+def _head_state(rows):
+    return tuple(
+        (r.system, r.generation, r.failures, r.retry_at, r.next_check, r.paused)
+        for r in rows
+    )
+
+
 async def _checkpoint(db, run, *, restored):
     """Use a dedicated clean session on a quiesced source or isolated restored copy."""
     if db.in_transaction() or db.get_bind().dialect.name != 'postgresql':
@@ -368,23 +399,11 @@ async def _checkpoint(db, run, *, restored):
         run.check()
         _include(stream, 'scope', scope[0])
         if restored:
-            await _require_ungranted(db)
-        run.check()
-        rows = (await db.execute(sa.select(index.head).order_by(index.head.c.system).limit(6))).all()
-        if tuple(row.system for row in rows) != SYSTEMS:
-            raise index.SourceFailure('unexpected_catalog_heads')
+            await _require_ungranted(db, run)
+        rows = await _read_heads(db, run)
         heads = {}
         for row in rows:
-            if (
-                type(row.generation) is not int
-                or type(row.paused) is not bool
-                or type(row.failures) is not int
-                or type(row.next_check) is not int
-                or (row.retry_at is not None and type(row.retry_at) is not int)
-            ):
-                raise index.SourceFailure('invalid_head')
-            run.check()
-            await index.state(db, row.system)
+            await index.state(db, row.system, check_read=run.check)
             heads[row.system] = row.generation
             _include(stream, 'head', row)
         run.check()
@@ -400,7 +419,7 @@ async def _checkpoint(db, run, *, restored):
     run.check()
     context = asdict(window)
     del context['public_key']
-    return scope, _encode(
+    return (scope, _head_state(rows)), _encode(
         {
             'format': FORMAT,
             'window': context,
@@ -472,7 +491,8 @@ async def verify_copy(db, payload, signature, *, window, expected_sha256, confir
     return True
 
 
-async def _verify_target(db, run, scope):
+async def _verify_target(db, run, snapshot):
+    scope, heads = snapshot
     # The previous snapshot cannot see a grant added while scanning documents.
     # Use a fresh transaction and repeat the target check after pool checkout.
     async with db.begin():
@@ -486,5 +506,6 @@ async def _verify_target(db, run, scope):
         run.check()
         if (database, await _relations(db)) != scope:
             raise index.SourceFailure('recovery_scope_changed')
-        run.check()
-        await _require_ungranted(db)
+        if _head_state(await _read_heads(db, run)) != heads:
+            raise index.SourceFailure('recovery_heads_changed')
+        await _require_ungranted(db, run)

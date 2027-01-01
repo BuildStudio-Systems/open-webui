@@ -241,11 +241,15 @@ async def snapshot(db, system, generation, *, lock=False, operation_id=None):
     return row
 
 
-async def state(db, system, *, lock=False):
+async def state(db, system, *, lock=False, check_read=None):
     query = sa.select(head).where(head.c.system == system)
     if lock:
         query = query.with_for_update(read=True)
+    if check_read is not None:
+        check_read()
     value = (await db.execute(query)).one_or_none()
+    if check_read is not None:
+        check_read()
     if value is None:
         raise SourceFailure('missing_head')
     # A rollback always appends a generation. A head behind the journal is
@@ -253,6 +257,8 @@ async def state(db, system, *, lock=False):
     latest = await db.scalar(
         sa.select(sa.func.max(editions.c.generation)).where(editions.c.system == system)
     )
+    if check_read is not None:
+        check_read()
     if (latest is None and value.generation != 0) or (
         latest is not None and (latest <= 0 or latest != value.generation)
     ):
@@ -524,7 +530,7 @@ def schedule(details, enabled, now):
         details['next_check'] = details['next_check'] or now
 
 
-async def _existing(db, system, manifest, *, lock=False):
+async def _existing(db, system, manifest, *, lock=False, check_read=None):
     found = {}
     # Bound statement size and fetch only exact versions referenced by the edition.
     pairs = sorted(manifest.items())
@@ -535,22 +541,29 @@ async def _existing(db, system, manifest, *, lock=False):
         )
         if lock:
             query = query.with_for_update(read=True)
+        if check_read is not None:
+            check_read()
         result = await db.execute(query)
+        if check_read is not None:
+            check_read()
         for record in result:
             if type(record.payload) is not str or fingerprint(record.payload) != record.digest:
                 raise SourceFailure('invalid_document')
             found[record.item] = record.digest
+            # Buffered documents can fill a whole batch without yielding.
+            if check_read is not None:
+                check_read()
     return found
 
 
-async def verify_documents(db, version, *, keys=None, lock=False):
+async def verify_documents(db, version, *, keys=None, lock=False, check_read=None):
     """Check the inventory on admin reads, and only authorized hits on employee reads."""
     manifest = version.manifest
     if keys is not None:
         if any(key not in manifest for key in keys):
             raise SourceFailure('unregistered_document')
         manifest = {key: manifest[key] for key in keys}
-    if await _existing(db, version.system, manifest, lock=lock) != manifest:
+    if await _existing(db, version.system, manifest, lock=lock, check_read=check_read) != manifest:
         raise SourceFailure('missing_document')
 
 

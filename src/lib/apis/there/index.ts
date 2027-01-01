@@ -275,6 +275,7 @@ export type OfficeCatalogInventory = {
 	navigation_candidates: number;
 	reviewed_navigation?: number;
 	reviewed_guides?: number;
+	page_only_guides?: number;
 	held: number;
 	reviewed_held_relations: number;
 	review_coverage?: {
@@ -863,7 +864,8 @@ const validReviewedEffects = (row: OfficeCatalogInventory) => {
 // the local policy. Held Web records are a separate, non-navigation set.
 const validCoverage = (row: OfficeCatalogInventory) => {
 	const detail = row.review_coverage;
-	if (detail === undefined) return row.reviewed_guides === undefined;
+	const pageOnly = row.page_only_guides;
+	if (detail === undefined) return row.reviewed_guides === undefined && pageOnly === undefined;
 	if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
 	const { linked_roots, linked_in_policy, web, api, get, protocol, action } = detail;
 	const policy = row.reviewed_navigation;
@@ -875,8 +877,13 @@ const validCoverage = (row: OfficeCatalogInventory) => {
 		linked_roots <= Math.min(links, row.navigation_candidates) &&
 		(links === 0) === (linked_roots === 0) &&
 		linked_in_policy <= Math.min(policy, linked_roots) &&
-		(row.reviewed_guides === undefined ||
-			(isCount(row.reviewed_guides) && row.reviewed_guides <= linked_in_policy)) &&
+		// A page can have independently reviewed UI evidence without a reviewed GET.
+		(pageOnly === undefined || (isCount(pageOnly) && pageOnly <= policy - linked_in_policy)) &&
+		(row.reviewed_guides === undefined
+			? pageOnly === undefined
+			: isCount(row.reviewed_guides) &&
+				row.reviewed_guides >= (pageOnly ?? 0) &&
+				row.reviewed_guides - (pageOnly ?? 0) <= linked_in_policy) &&
 		policy + linked_roots - linked_in_policy <= row.navigation_candidates &&
 		web + row.navigation_candidates === row.by_channel.web &&
 		api + links === row.by_channel.api &&
@@ -927,6 +934,7 @@ const validCandidates = ({
 		row.reviewed_effects === undefined &&
 		row.review_coverage === undefined &&
 		row.reviewed_guides === undefined &&
+		row.page_only_guides === undefined &&
 		Object.keys(row.by_channel).length === 4 &&
 		web === 12 &&
 		api === 22 &&

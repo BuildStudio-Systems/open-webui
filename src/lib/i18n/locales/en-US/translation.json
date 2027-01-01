@@ -3512,6 +3512,8 @@
   "Review coverage by channel": "Review coverage by channel",
   "Root pages with reviewed links": "Root pages with reviewed links",
   "Pages with trilingual guidance": "Pages with trilingual guidance",
+  "Every page in the local policy has a guide. Viewing a guide requires separate permission.": "Every page in the local policy has a guide. Viewing a guide requires separate permission.",
+  "{{pages}} guides rely on page source alone. They grant no API access.": "{{pages}} guides rely on page source alone. They grant no API access.",
   "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.": "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.",
   "Also covered by local policy": "Also covered by local policy",
   "Records still missing a link": "Records still missing a link",

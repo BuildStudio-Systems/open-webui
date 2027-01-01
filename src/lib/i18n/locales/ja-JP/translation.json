@@ -3500,6 +3500,8 @@
   "Review coverage by channel": "種類別の照合状況",
   "Root pages with reviewed links": "関連を照合したルートページ",
   "Pages with trilingual guidance": "3 言語の案内があるページ",
+  "Every page in the local policy has a guide. Viewing a guide requires separate permission.": "ローカルの検索対象ページすべてに案内があります。閲覧には別途権限が必要です。",
+  "{{pages}} guides rely on page source alone. They grant no API access.": "うち {{pages}} ページの案内は画面のソースのみを参照しています。API へのアクセス権は付与されません。",
   "Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.": "対象のうち {{remaining}} ページは案内が未整備です。案内の閲覧には別途権限が必要です。",
   "Also covered by local policy": "うちローカル検索ポリシーの対象",
   "Records still missing a link": "関連が未確認のレコード",

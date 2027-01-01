@@ -128,6 +128,13 @@ describe('Office catalog refresh lifecycle', () => {
 		expect(source).toContain(`$i18n.t('${label}')`);
 		expect(translations[label]).toBeTruthy();
 		expect(translations[note]).toContain('{{remaining}}');
+		const complete = 'Every page in the local policy has a guide. Viewing a guide requires separate permission.';
+		const pageOnly = '{{pages}} guides rely on page source alone. They grant no API access.';
+		expect(source).toContain('source.reviewed_guides === source.reviewed_navigation');
+		expect(source).toContain(`$i18n.t('${complete}')`);
+		expect(source).toContain(`$i18n.t('${pageOnly}'`);
+		expect(translations[complete]).toBeTruthy();
+		expect(translations[pageOnly]).toContain('{{pages}}');
 	});
 
 	it.each(['en-US', 'ja-JP', 'zh-CN'])('labels potentially saving paths separately in %s', (language) => {

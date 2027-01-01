@@ -685,10 +685,21 @@
 					</dl>
 					{#if source.reviewed_guides !== undefined && source.reviewed_navigation !== undefined}
 						<p class="{secondary} mt-1">
-							{$i18n.t('Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.', {
-								remaining: number.format(source.reviewed_navigation - source.reviewed_guides)
-							})}
+							{#if source.reviewed_navigation > 0 && source.reviewed_guides === source.reviewed_navigation}
+								{$i18n.t('Every page in the local policy has a guide. Viewing a guide requires separate permission.')}
+							{:else}
+								{$i18n.t('Guidance is missing for {{remaining}} policy pages. Viewing a guide requires separate permission.', {
+									remaining: number.format(source.reviewed_navigation - source.reviewed_guides)
+								})}
+							{/if}
 						</p>
+						{#if source.page_only_guides}
+							<p class="{secondary} mt-1" data-office-page-only>
+								{$i18n.t('{{pages}} guides rely on page source alone. They grant no API access.', {
+									pages: number.format(source.page_only_guides)
+								})}
+							</p>
+						{/if}
 					{/if}
 					<h4 class="mt-3 text-sm font-medium">{$i18n.t('Records still missing a link')}</h4>
 					<dl class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">

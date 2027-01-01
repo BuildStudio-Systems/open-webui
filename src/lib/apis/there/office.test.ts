@@ -919,6 +919,34 @@ describe('THERE business catalog', () => {
 		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
 	});
 
+	it.each([[72, 7], [66, 1], [7, 7], [65, 0]])(
+		'accepts %i guides including %i reviewed solely from the page',
+		async (reviewed_guides, page_only_guides) => {
+			setup({ ...overview, source_catalog: { ...reviewed, reviewed_guides, page_only_guides } });
+			expect((await getOfficeCatalog('test-session')).source_catalog).toMatchObject({
+				reviewed_guides, page_only_guides, review_coverage: detail
+			});
+		}
+	);
+
+	it.each([
+		[72, 8], [72, 6], [73, 7], [6, 7], [65, -1], [65, 1.2], [65, true],
+		[65, '7'], [65, null], [undefined, 0], [undefined, 7]
+	])('refuses inconsistent page evidence %#', async (reviewed_guides, page_only_guides) => {
+		setup({ ...overview, source_catalog: { ...reviewed, reviewed_guides, page_only_guides } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('refuses page evidence with no source coverage', async () => {
+		setup({ ...overview, source_catalog: { ...source, page_only_guides: 0 } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it('refuses page evidence on the separate candidate', async () => {
+		setup({ ...overview, candidate_catalogs: [{ ...overview.candidate_catalogs[0], page_only_guides: 0 }] });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
 	it('keeps linked roots separate from local policy and held Web records', async () => {
 		setup({ ...overview, source_catalog: reviewed });
 		const result = await getOfficeCatalog('test-session');

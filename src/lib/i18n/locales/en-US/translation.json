@@ -3573,6 +3573,8 @@
   "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.": "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.",
   "Observed on": "Observed on",
   "Published records": "Published records",
+  "Some workspace permissions could not be checked.": "Some workspace permissions could not be checked.",
+  "Check workspace access again": "Check workspace access again",
   "Find a Finance page": "Find a Finance page",
   "Search by task, page name or path": "Search by task, page name or path",
   "Looking up pages…": "Looking up pages…",

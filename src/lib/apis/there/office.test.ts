@@ -419,15 +419,17 @@ describe('Bounded catalog reads and writes', () => {
 		return pending;
 	}
 
-	it.each(['read', 'sync', 'rollback'] as const)(
+	it.each(['navigation', 'read', 'sync', 'rollback'] as const)(
 		'cancels %s when the parent page goes away',
 		async (action) => {
 			const parent = new AbortController();
 			const mock = stalledRequest();
 			const request =
-				action === 'read'
-					? getOfficeCatalog('test', parent.signal)
-					: updateOfficeCatalog('test', action, 2, 'once', parent.signal, 'order');
+				action === 'navigation'
+					? hasOfficeNavigation('test', parent.signal)
+					: action === 'read'
+						? getOfficeCatalog('test', parent.signal)
+						: updateOfficeCatalog('test', action, 2, 'once', parent.signal, 'order');
 			const pending = expect(request).rejects.toMatchObject({ name: 'AbortError' });
 			parent.abort();
 			await pending;
@@ -436,18 +438,20 @@ describe('Bounded catalog reads and writes', () => {
 		}
 	);
 
-	it.each(['read', 'sync', 'rollback'] as const)(
+	it.each(['navigation', 'read', 'sync', 'rollback'] as const)(
 		'bounds %s without replaying a write or blocking readback',
 		async (action) => {
 			vi.useFakeTimers();
 			const parent = new AbortController();
 			const mock = stalledRequest();
 			const request =
-				action === 'read'
-					? getOfficeCatalog('test', parent.signal)
-					: updateOfficeCatalog('test', action, 2, 'once', parent.signal, 'slot');
+				action === 'navigation'
+					? hasOfficeNavigation('test', parent.signal)
+					: action === 'read'
+						? getOfficeCatalog('test', parent.signal)
+						: updateOfficeCatalog('test', action, 2, 'once', parent.signal, 'slot');
 			const pending = expect(request).rejects.toMatchObject({ name: 'AbortError' });
-			await vi.advanceTimersByTimeAsync(action === 'read' ? 14999 : 29999);
+			await vi.advanceTimersByTimeAsync(action === 'read' || action === 'navigation' ? 14999 : 29999);
 			expect(mock.mock.calls[0][1].signal.aborted).toBe(false);
 			await vi.advanceTimersByTimeAsync(1);
 			await pending;

@@ -165,24 +165,58 @@
 		if (section === 'navigation') selectSection('knowledge');
 	}
 
-	// Workspace roles alone do not confer access to the business catalog.
-	function probeOfficeAccess(userId?: string, role?: string) {
+	// Only retry an inconclusive entry check. A denial, an unavailable
+	// feature and every write remain outside the retry path.
+	type Entry = 'navigation' | 'office';
+	let failedEntries: Entry[] = [];
+	let retryAccess: (() => void) | undefined;
+
+	function closeOfficeAccess() {
 		officeProbe?.abort();
+		officeProbe = undefined;
+		retryAccess = undefined;
+		failedEntries = [];
 		hideOfficeCatalog();
 		hideNavigation();
+	}
+
+	function probeOfficeAccess(userId?: string, role?: string) {
+		closeOfficeAccess();
 		if (!userId || !localStorage.token) return;
 		const token = localStorage.token;
 		const controller = new AbortController();
 		officeProbe = controller;
-		const current = () => !controller.signal.aborted && token === localStorage.token;
-		hasOfficeNavigation(token, controller.signal).then((available) => {
-			if (current()) navigationAccess = available;
-		}).catch(() => {});
-		if (role === 'admin') {
-			getOfficeCatalog(token, controller.signal).then(() => {
-				if (current()) officeAccess = true;
-			}).catch(() => {});
+		const current = () =>
+			!controller.signal.aborted && token === localStorage.token &&
+			$user?.id === userId && $user?.role === role;
+
+		async function check(entry: Entry) {
+			try {
+				if (entry === 'navigation') {
+					const available = await hasOfficeNavigation(token, controller.signal);
+					if (current()) navigationAccess = available;
+				} else if (role === 'admin') {
+					await getOfficeCatalog(token, controller.signal);
+					if (current()) officeAccess = true;
+				}
+			} catch (error) {
+				if (!current()) return;
+				const transient = error instanceof ThereRequestError
+					? [502, 503, 504].includes(error.status)
+					: error instanceof TypeError || (error instanceof DOMException && error.name === 'AbortError');
+				if (transient && !failedEntries.includes(entry)) failedEntries = [...failedEntries, entry];
+			}
 		}
+
+		retryAccess = () => {
+			if (controller.signal.aborted) return;
+			if (!current()) return closeOfficeAccess();
+			const retry = failedEntries;
+			failedEntries = [];
+			for (const entry of retry) void check(entry);
+		};
+		void check('navigation');
+		if (role === 'admin') void check('office');
 	}
 
 	$: if (workspaceMounted) probeOfficeAccess($user?.id, $user?.role);
@@ -936,7 +970,14 @@
 		workspaceMounted = true;
 		loadStatus();
 		loadKnowledge();
-		return () => officeProbe?.abort();
+		const sessionChanged = (event: StorageEvent) => {
+			if (event.key === 'token' || event.key === null) closeOfficeAccess();
+		};
+		window.addEventListener('storage', sessionChanged);
+		return () => {
+			window.removeEventListener('storage', sessionChanged);
+			officeProbe?.abort();
+		};
 	});
 </script>
 
@@ -963,6 +1004,14 @@
 			>
 		{/each}
 	</nav>
+	{#if failedEntries.length}
+		<div class="flex flex-wrap items-center gap-2 text-sm" role="status">
+			<span>{$i18n.t("Some workspace permissions could not be checked.")}</span>
+			<button type="button" class={secondaryClass} on:click={() => retryAccess?.()}>
+				{$i18n.t("Check workspace access again")}
+			</button>
+		</div>
+	{/if}
 	{#if notice}
 		<div
 			role="status"

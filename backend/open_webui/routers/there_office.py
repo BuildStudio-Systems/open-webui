@@ -455,7 +455,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                 projection.get('source_deployment_status') == 'source_version_confirmed'
                 and (
                     getattr(request.app.state, 'office_attest', None) is not owner
-                    or getattr(source, 'release_owner', owner) is not owner
+                    or getattr(source, 'release_owner', None) is not owner
                 )
             ):
                 projection.update(source_deployment_status='unavailable', source_verified_at=None)
@@ -601,11 +601,16 @@ async def register_catalog(app, root, stack):
 
     owner = getattr(app.state, 'office_attest', None)
 
+    def release_current():
+        if source is not getattr(app.state, 'office_source', None) or getattr(source, 'release_owner', None) is not owner:
+            raise ValueError('detached release reader')
+        return owner is getattr(app.state, 'office_attest', None)
+
     def attest():
-        if owner is not getattr(app.state, 'office_attest', None):
+        if not release_current():
             return None
         evidence = owner()
-        return evidence if owner is getattr(app.state, 'office_attest', None) else None
+        return evidence if release_current() else None
 
     source = FinanceSource(root, attest=attest if callable(owner) else None)
     source.release_owner = owner
@@ -628,6 +633,12 @@ async def register_catalog(app, root, stack):
             and getattr(app.state, 'office_binding', None) is managed
             and getattr(app.state, 'office_source', None) is source
             and getattr(app.state, 'office_attest', None) is owner
+            # LinkedSessions calls this before reading the directory and
+            # after each native wait, including its final withdrawal drain.
+            # A source can be detached without replacing app.state itself.
+            and getattr(source, 'linked_provider', None) is managed
+            and getattr(source, 'release_owner', None) is owner
+            and getattr(source, 'attest', None) is attest
         )
 
     if directory is not None:

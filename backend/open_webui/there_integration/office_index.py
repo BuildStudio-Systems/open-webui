@@ -256,6 +256,9 @@ async def state(db, system, *, lock=False):
         or value.failures < 0
         or (value.retry_at is not None and not 0 < value.retry_at <= 253402300799)
         or (value.failures > 0) != (value.retry_at is not None)
+        # A failed attempt sets both deadlines in one transaction. Do not
+        # display, claim or sign a restored head with two different schedules.
+        or (value.retry_at is not None and value.retry_at != value.next_check)
     ):
         raise SourceFailure('invalid_head')
     return value

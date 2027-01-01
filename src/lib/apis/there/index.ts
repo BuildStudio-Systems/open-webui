@@ -171,7 +171,7 @@ const request = async <T>(token: string, path: string, init: RequestInit = {}): 
 };
 
 export const hasOfficeNavigation = async (token: string, signal: AbortSignal) => {
-	const result = await request<{ available: boolean }>(token, '/office/navigation', {
+	const result = await catalogRequest<{ available: boolean }>(token, '/office/navigation', {
 		signal,
 		redirect: 'error'
 	});

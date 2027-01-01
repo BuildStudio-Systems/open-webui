@@ -3561,6 +3561,8 @@
   "Historical records only. Current deployments are unverified. Navigation, viewing and execution are disabled.": "過去の記録のみを表示しています。現行版は未確認で、案内・閲覧・実行はできません。",
   "Observed on": "確認日",
   "Published records": "公開済み",
+  "Some workspace permissions could not be checked.": "ワークスペースの一部の権限を確認できませんでした。",
+  "Check workspace access again": "ワークスペースの権限を再確認",
   "Find a Finance page": "Finance のページを検索",
   "Search by task, page name or path": "業務内容、ページ名、パスを入力",
   "Looking up pages…": "検索中…",

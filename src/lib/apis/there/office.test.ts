@@ -1108,6 +1108,30 @@ describe('THERE business catalog', () => {
 		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
 	});
 
+	it.each(['damaged', 'source_unavailable'])('holds unverifiable %s publications', async (status) => {
+		const index = {
+			...overview.index,
+			publication_unverified: true,
+			status,
+			automation: 'off',
+			next_check: null
+		};
+		const permissions = { sync: false, rollback: false };
+		setup({ ...overview, index, permissions });
+		expect((await getOfficeCatalog('test-session')).index.publication_unverified).toBe(true);
+		for (const patch of [
+			{ permissions: overview.permissions },
+			{ permissions: { sync: false, rollback: true } },
+			{ index: { ...index, publication_unverified: 'true' } },
+			{ index: { ...index, status: 'ready' } },
+			{ index: { ...index, automation: 'scheduled', next_check: 1800000010 } },
+			{ index: { ...index, last_update: { at: 1800000001, outcome: 'synced' } } }
+		]) {
+			setup({ ...overview, permissions, index, ...patch });
+			await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+		}
+	});
+
 	it('requests an uncached, authenticated view without a user or tenant selector', async () => {
 		const fetchMock = setup(overview);
 		const { signal } = new AbortController();

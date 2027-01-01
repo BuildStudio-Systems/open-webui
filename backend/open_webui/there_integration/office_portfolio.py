@@ -78,7 +78,7 @@ def project(reviewed, rights, automatic, now):
             index.schedule(details, right(system, 'sync') in automatic, now)
             row['index'] = details
             row['permissions'] = {
-                'sync': right(system, 'sync') in rights,
+                'sync': not details.get('publication_unverified') and right(system, 'sync') in rights,
                 'rollback': rollback and details['status'] != 'damaged' and right(system, 'rollback') in rights,
             }
     return result

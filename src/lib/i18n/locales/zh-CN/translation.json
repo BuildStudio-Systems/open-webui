@@ -3455,6 +3455,7 @@
   "Protocols": "协议",
   "Index synced": "索引已同步",
   "Last index operation": "最近一次索引操作",
+  "Index publication could not be verified. Reconcile the operation records before resuming updates.": "无法核实索引发布记录。请先核对操作记录，再恢复更新。",
   "Index restored": "索引已恢复",
   "The request completed without creating a new index generation.": "请求已完成，未生成新一代索引。",
   "This request was already processed. No further update was made.": "此请求已处理，未重复更新。",

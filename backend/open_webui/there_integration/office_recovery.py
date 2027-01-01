@@ -17,9 +17,17 @@ from open_webui.there_integration import office_index as index
 from open_webui.there_integration.office_navigation import audit
 
 SYSTEMS = ('finance', 'order', 'share', 'slot', 'web')
-FORMAT = 'there-office-logical-copy-v2'
+FORMAT = 'there-office-logical-copy-v3'
 MAX_LIFETIME = 900
 MAX_BYTES = 8192
+
+
+@dataclass(frozen=True, slots=True)
+class Publication:
+    system: str
+    generation: int
+    digest: str
+    updated_at: int
 
 
 @dataclass(frozen=True, repr=False)
@@ -91,9 +99,10 @@ async def _scope(db):
 
 
 async def _relations(db):
-    """All six catalog relations must resolve to the intended durable tables."""
+    """All seven catalog relations must resolve to the intended durable tables."""
     names = sorted(t.name for t in (
-        index.head, index.editions, index.documents, audit, ThereOperation.__table__, AccessGrant.__table__
+        index.head, index.editions, index.documents, index.publications, audit,
+        ThereOperation.__table__, AccessGrant.__table__
     ))
     rows = (await db.execute(sa.text("""
         SELECT c.relname, c.oid, c.relfilenode
@@ -186,6 +195,9 @@ async def _require_rollback_history(db, table):
     scope = base.c.system + sa.literal(':') + sa.cast(base.c.generation, sa.Text)
     valid = sa.exists().where(
         scope == table.c.resource_id,
+        index.publications.c.operation_id == table.c.id,
+        index.publications.c.system == result.c.system,
+        index.publications.c.generation == result.c.generation,
         selected.c.system == base.c.system, result.c.system == base.c.system,
         selected.c.generation == base.c.generation - 1,
         result.c.generation == base.c.generation + 1,
@@ -201,19 +213,35 @@ async def _require_rollback_history(db, table):
         raise index.SourceFailure('invalid_catalog_operation')
 
 
-async def _require_operation_coverage(db, table):
-    # Every appended edition must have a committed write on its predecessor.
-    # These second-resolution rows establish coverage, not unique attribution.
-    edition = index.editions
-    predecessor = edition.c.system + sa.literal(':') + sa.cast(edition.c.generation - 1, sa.Text)
-    covered = sa.exists().where(
-        table.c.resource_id == predecessor,
-        table.c.action.in_(('office.catalog.sync', 'office.catalog.rollback')),
-        table.c.state == 'succeeded', table.c.error_code.is_(None),
-        table.c.created_at <= edition.c.updated_at, table.c.updated_at >= edition.c.updated_at,
-    ).correlate(edition)
-    if await db.scalar(sa.select(sa.exists().where(~covered).select_from(edition))) is not False:
+async def _publications(db, stream, heads):
+    # Join by the exact operation, never by timestamp. Stream the history
+    # in key order and check that neither side has extra or missing rows.
+    links = index.publications.c
+    editions = index.editions.c
+    query = index.publication_query().add_columns(
+        editions.digest, editions.updated_at.label('published_at'),
+    ).where(
+        links.system == editions.system, links.generation == editions.generation,
+    ).order_by(links.system, links.generation)
+    seen = dict.fromkeys(SYSTEMS, 0)
+    rows = await db.stream(query)
+    try:
+        async for row in rows.yield_per(100):
+            if row.system not in seen or row.generation != seen[row.system] + 1:
+                raise index.SourceFailure('invalid_catalog_operation')
+            edition = Publication(row.system, row.generation, row.digest, row.published_at)
+            try:
+                index._check_publication(edition, row)
+            except index.SourceFailure:
+                raise index.SourceFailure('invalid_catalog_operation') from None
+            seen[row.system] += 1
+            _include(stream, 'publication', (row.system, row.generation, row.operation_id, row.proof))
+    finally:
+        await rows.close()
+    count = sum(heads.values())
+    if seen != heads or await db.scalar(sa.select(sa.func.count()).select_from(index.publications)) != count:
         raise index.SourceFailure('invalid_catalog_operation')
+    return count
 
 
 async def _receipts(db, stream, heads):
@@ -225,7 +253,6 @@ async def _receipts(db, stream, heads):
             raise index.SourceFailure('invalid_catalog_operation')
         _include(stream, 'operation', row)
         receipts += 1
-    await _require_operation_coverage(db, table)
     await _require_rollback_history(db, table)
     events = 0
     rows = await db.stream(sa.select(audit).order_by(audit.c.id))
@@ -277,6 +304,7 @@ async def _checkpoint(db, window, *, restored):
             raise index.SourceFailure('unexpected_recovery_release')
         documents = await _documents(db, stream)
         receipts, events = await _receipts(db, stream, heads)
+        publications = await _publications(db, stream, heads)
     _authorize(window)
     context = asdict(window)
     del context['public_key']
@@ -289,6 +317,7 @@ async def _checkpoint(db, window, *, restored):
             'releases': releases,
             'documents': documents,
             'receipts': receipts,
+            'publications': publications,
             'lookup_events': events,
         }
     )

@@ -67,6 +67,8 @@
 		warning: 'Approaching capacity',
 		full: 'At capacity'
 	};
+	const publicationWarning =
+		'Index publication could not be verified. Reconcile the operation records before resuming updates.';
 	const indexLabels: Record<OfficeCatalog['index']['status'], string> = {
 		ready: 'Index ready',
 		stale: 'Index out of date',
@@ -401,10 +403,10 @@
 		{@const confirmed = deployment === 'source_version_confirmed'}
 		{#if index.status === 'source_unavailable' || index.status === 'damaged'}
 			<p
-				role={index.status === 'damaged' ? 'alert' : 'status'}
+				role={index.publication_unverified || index.status === 'damaged' ? 'alert' : 'status'}
 				class="rounded-xl bg-amber-50 p-3 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300"
 			>
-				{$i18n.t(indexLabels[index.status])}
+				{$i18n.t(index.publication_unverified ? publicationWarning : indexLabels[index.status])}
 			</p>
 		{/if}
 		<section
@@ -662,7 +664,7 @@
 										<span>{$i18n.t('Changed')} {number.format(entry.changed)}</span>
 										<span>{$i18n.t('Removed')} {number.format(entry.removed)}</span>
 									</div>
-									{#if index.status !== 'source_unavailable'}
+									{#if index.status !== 'source_unavailable' && !index.publication_unverified}
 										<p class={secondary} data-source-match={String(entry.matches_source)}>
 											{$i18n.t(
 												entry.matches_source
@@ -909,11 +911,13 @@
 									{/if}
 									<p>
 										{$i18n.t(
-											!hasOfficeReviewSource(row)
-												? 'Historical source unavailable. Updates disabled.'
-												: portfolio.status === 'damaged'
-													? 'Historical index damaged. Rollback disabled.'
-													: indexLabels[portfolio.status]
+											portfolio.publication_unverified
+												? publicationWarning
+												: !hasOfficeReviewSource(row)
+													? 'Historical source unavailable. Updates disabled.'
+													: portfolio.status === 'damaged'
+														? 'Historical index damaged. Rollback disabled.'
+														: indexLabels[portfolio.status]
 										)}
 									</p>
 									{#if row.historical_links}

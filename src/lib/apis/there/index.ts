@@ -379,6 +379,7 @@ export type OfficeCatalog = {
 		failures?: number;
 		paused?: boolean;
 		history?: OfficeIndexGeneration[];
+		publication_unverified?: true;
 		last_update?: { at: number; outcome: 'synced' | 'restored' | 'failed' };
 		source_delta?: { added: number; changed: number; removed: number };
 	};
@@ -543,7 +544,11 @@ function validUpdateReceipt(index: OfficeCatalog['index']) {
 	return receipt.outcome === 'synced' && index.paused === false;
 }
 
-const validIndex = (index: OfficeCatalog['index'], sourceCount: number) =>
+const validIndex = (
+	index: OfficeCatalog['index'],
+	sourceCount: number,
+	rights: OfficeCatalog['permissions'] | undefined
+) =>
 	isCount(index?.generation) &&
 	indexStatuses.includes(index.status) &&
 	(index.paused === undefined || typeof index.paused === 'boolean') &&
@@ -551,6 +556,16 @@ const validIndex = (index: OfficeCatalog['index'], sourceCount: number) =>
 	validTime(index.retry_at ?? null) &&
 	validAutomation(index) &&
 	validHistory(index) &&
+	(index.publication_unverified === undefined ||
+		(index.publication_unverified === true &&
+			index.generation > 0 &&
+			(index.status === 'damaged' || index.status === 'source_unavailable') &&
+			(index.automation === 'off' || index.automation === 'paused') &&
+			!index.history?.some((entry) => entry.matches_source) &&
+			index.last_update === undefined &&
+			index.source_delta === undefined &&
+			rights?.sync === false &&
+			rights.rollback === false)) &&
 	validSourceDelta(index, sourceCount) &&
 	validUpdateReceipt(index) &&
 	(index.previous_generation === null ||
@@ -638,7 +653,7 @@ function restrictPortfolioIndex(row: OfficeReviewedSystem, portfolio?: boolean) 
 	if (
 		portfolio !== true ||
 		!index ||
-		!validIndex(index, row.published_records) ||
+		!validIndex(index, row.published_records, permissions) ||
 		index.history?.some((entry) => !officeReviewDate(entry.version)) ||
 		typeof permissions?.sync !== 'boolean' ||
 		typeof permissions.rollback !== 'boolean' ||
@@ -811,7 +826,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validValidation(result.validation, result.source_catalog.version) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
-		!validIndex(result.index, result.source_catalog.navigation_candidates) ||
+		!validIndex(result.index, result.source_catalog.navigation_candidates, result.permissions) ||
 		typeof result.permissions?.sync !== 'boolean' ||
 		typeof result.permissions?.rollback !== 'boolean' ||
 		!validOfficeAccess(result)

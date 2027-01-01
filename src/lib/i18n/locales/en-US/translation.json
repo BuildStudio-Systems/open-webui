@@ -3443,6 +3443,7 @@
   "Protocols": "Protocols",
   "Index synced": "Index synced",
   "Last index operation": "Last index operation",
+  "Index publication could not be verified. Reconcile the operation records before resuming updates.": "Index publication could not be verified. Reconcile the operation records before resuming updates.",
   "Index restored": "Index restored",
   "The request completed without creating a new index generation.": "The request completed without creating a new index generation.",
   "This request was already processed. No further update was made.": "This request was already processed. No further update was made.",

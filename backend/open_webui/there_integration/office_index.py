@@ -25,6 +25,10 @@ class SourceFailure(Exception):
     pass
 
 
+class UnconfirmedPublication(SourceFailure):
+    pass
+
+
 class RecordedFailure(SourceFailure):
     pass
 
@@ -78,6 +82,7 @@ head = table('head', 'system', 'generation', 'failures', 'retry_at', 'next_check
 editions = table(
     'edition', 'system', 'generation', 'version', 'revision', 'registry', 'digest', 'manifest', 'delta', 'updated_at'
 )
+publications = table('publication', 'system', 'generation', 'operation_id', 'proof')
 documents = table('document', 'system', 'item', 'digest', 'payload')
 
 
@@ -151,6 +156,62 @@ def validate(row):
         raise SourceFailure('invalid_manifest')
 
 
+def _publication_proof(edition, receipt):
+    # A consistency binding, not an authorization or an external signature.
+    return fingerprint(json.dumps([
+        'office-publication-v1', edition.system, edition.generation, edition.digest,
+        edition.updated_at, receipt.id, receipt.user_id, receipt.request_id, receipt.action,
+        receipt.resource_id, receipt.created_at, receipt.updated_at,
+    ], ensure_ascii=False, separators=(',', ':')))
+
+
+def _check_publication(edition, receipt):
+    if (
+        receipt is None or receipt.state != 'succeeded' or receipt.error_code is not None
+        or receipt.action not in ('office.catalog.sync', 'office.catalog.rollback')
+        or receipt.resource_id != f'{edition.system}:{edition.generation - 1}'
+        or not 0 < receipt.created_at <= edition.updated_at <= receipt.updated_at <= int(time.time())
+        or receipt.proof != _publication_proof(edition, receipt)
+    ):
+        raise UnconfirmedPublication('unconfirmed_publication')
+
+
+def publication_query():
+    operations = ThereOperation.__table__
+    return sa.select(publications, operations).select_from(
+        publications.join(operations, publications.c.operation_id == operations.c.id)
+    )
+
+
+async def verify_publications(db, versions, *, lock=False):
+    if not versions:
+        return
+    system = versions[0].system
+    query = publication_query().where(
+        publications.c.system == system,
+        publications.c.generation.in_([row.generation for row in versions]),
+    )
+    if lock:
+        query = query.with_for_update(read=True)
+    rows = (await db.execute(query)).all()
+    receipts = {row.generation: row for row in rows}
+    if len(receipts) != len(rows):
+        raise UnconfirmedPublication('unconfirmed_publication')
+    for row in versions:
+        _check_publication(row, receipts.get(row.generation))
+
+
+async def _publish(db, system, generation, audit):
+    version = (await db.execute(sa.select(editions).where(
+        editions.c.system == system, editions.c.generation == generation,
+    ))).one()
+    if not audit.created_at <= version.updated_at <= audit.updated_at:
+        raise SourceFailure('invalid_publication_time')
+    await db.execute(sa.insert(publications).values(
+        system=system, generation=generation, operation_id=audit.id, proof=_publication_proof(version, audit),
+    ))
+
+
 async def snapshot(db, system, generation, *, lock=False):
     if not generation:
         return None
@@ -161,6 +222,7 @@ async def snapshot(db, system, generation, *, lock=False):
     if row is None:
         raise SourceFailure('missing_snapshot')
     validate(row)
+    await verify_publications(db, [row], lock=lock)
     return row
 
 
@@ -284,9 +346,14 @@ async def describe(db, source, *, offline=False):
         status = 'failed'
     elif version:
         status = 'ready' if version.digest == source.digest else 'stale'
+    pending = {}
     if version:
         try:
+            await verify_publications(db, versions, lock=True)
             await verify_documents(db, version)
+        except UnconfirmedPublication:
+            pending['publication_unverified'] = True
+            status = 'damaged'
         except SourceFailure:
             status = 'damaged'
     rollback_eligible = (
@@ -303,8 +370,7 @@ async def describe(db, source, *, offline=False):
             rollback_eligible = False
     # Compare the checked source to the active edition, independently of
     # the historical change that last produced this generation.
-    pending = {}
-    receipt = await _last_update(db, source.system, current, version)
+    receipt = None if status == 'damaged' else await _last_update(db, source.system, current, version)
     if receipt:
         pending['last_update'] = receipt
     if not offline and status in ('ready', 'stale', 'empty'):
@@ -325,7 +391,9 @@ async def describe(db, source, *, offline=False):
                 'generation': row.generation,
                 'version': row.version,
                 'updated_at': row.updated_at,
-                'matches_source': not offline and row.digest == source.digest,
+                'matches_source': (
+                    not offline and 'publication_unverified' not in pending and row.digest == source.digest
+                ),
                 **row.delta,
             }
             for row in versions
@@ -336,7 +404,7 @@ async def describe(db, source, *, offline=False):
 
 def schedule(details, enabled, now):
     """Project due times, never promise that a worker completed the check."""
-    if details['paused'] or not enabled:
+    if details['paused'] or not enabled or details.get('publication_unverified'):
         details['automation'] = 'paused' if details['paused'] else 'off'
         details['next_check'] = details['retry_at'] = None
     elif details['retry_at'] is not None:
@@ -423,9 +491,16 @@ async def _ingest(db, system, source, manifest):
         await db.execute(sa.insert(documents), missing)
 
 
-async def _prepare(db, system, source, current, rollback):
+async def _verified_history(db, system, current):
+    rows = await recent(db, system, current.generation)
+    await verify_publications(db, rows, lock=True)
+    return rows
+
+
+async def _prepare(db, system, source, current, rollback, recent_versions=None):
     manifest = _source_manifest(system, source)
-    recent_versions = await recent(db, system, current.generation)
+    if recent_versions is None:
+        recent_versions = await _verified_history(db, system, current)
     if rollback:
         if current.generation <= 1:
             raise Conflict()
@@ -492,6 +567,18 @@ async def _claim(db, condition, actor, request_id, operation, scope, automatic, 
     return True
 
 
+async def _scheduled_history(db, system, current):
+    # Hold the head and verified rows until commit. Reconciliation requires the
+    # owner, so skip source reloads and repeated failure receipts in this case.
+    try:
+        return await _verified_history(db, system, current)
+    except UnconfirmedPublication as exc:
+        raise NotDue() from exc
+    except SourceFailure:
+        # Preserve the normal failure receipt for other invalid history.
+        return None
+
+
 async def change(db, *, system, action, expected, request_id, actor, load, check, automatic=False):
     """The head, immutable version, documents and audit share the same DB commit."""
     if action not in {'sync', 'rollback'} or (automatic and action != 'sync'):
@@ -506,6 +593,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
         if not await _claim(db, condition, actor, request_id, operation, scope, automatic, check):
             return 'duplicate'
         current = await state(db, system)
+        history = await _scheduled_history(db, system, current) if automatic else None
         audit = ThereOperation(
             id=str(uuid4()),
             user_id=actor,
@@ -521,7 +609,7 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
         try:
             source = await _load_source(system, load)
             async with db.begin_nested():
-                generation = await _prepare(db, system, source, current, action == 'rollback')
+                generation = await _prepare(db, system, source, current, action == 'rollback', history)
         except (SourceFailure, OSError, ValueError) as exc:
             failures = current.failures + 1
             retry = int(time.time()) + min(3600, 30 * (2 ** min(failures - 1, 7)))
@@ -552,6 +640,8 @@ async def change(db, *, system, action, expected, request_id, actor, load, check
                 )
             )
         audit.updated_at = int(time.time())
+        if audit.state == 'succeeded' and generation != expected:
+            await _publish(db, system, generation, audit)
         await check()
         failure_code = audit.error_code
         await db.commit()

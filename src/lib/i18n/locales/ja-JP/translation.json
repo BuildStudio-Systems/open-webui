@@ -3431,6 +3431,7 @@
   "Protocols": "プロトコル",
   "Index synced": "インデックスを同期しました",
   "Last index operation": "直近のインデックス操作",
+  "Index publication could not be verified. Reconcile the operation records before resuming updates.": "インデックスの公開記録を確認できません。操作記録を照合してから更新を再開してください。",
   "Index restored": "インデックスを復元しました",
   "The request completed without creating a new index generation.": "処理が完了しました。新しい世代のインデックスは作成されませんでした。",
   "This request was already processed. No further update was made.": "処理済みのリクエストのため、再度の更新は行われませんでした。",

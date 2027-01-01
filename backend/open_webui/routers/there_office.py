@@ -404,7 +404,7 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
             check_deadline(request)
             project_optional(projection, rights, reviewed, rechecked, automatic, now)
             permissions = {
-                'sync': ('finance.sync', 'write') in rights,
+                'sync': not details.get('publication_unverified') and ('finance.sync', 'write') in rights,
                 'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
             }
             return {

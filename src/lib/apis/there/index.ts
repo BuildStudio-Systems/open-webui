@@ -314,6 +314,16 @@ type OfficeAutomation =
 	| { automation: 'off' | 'paused'; next_check: null }
 	| { automation: 'scheduled' | 'retry'; next_check: number };
 
+type OfficeQuestionCounts = {
+	cases: number;
+	samples: number;
+	top1: number;
+	top3: number;
+	p95_ms: number;
+};
+
+type LanguageResults = Record<'zh' | 'en' | 'ja', OfficeQuestionCounts>;
+
 type OfficeSearchMetrics = {
 	version: '576';
 	method: 'hybrid';
@@ -372,6 +382,7 @@ export type OfficeCatalog = {
 		cases: 55;
 		samples: 330;
 	};
+	search_languages?: Partial<Record<'validation' | 'role_validation', LanguageResults>>;
 	role_validation?: OfficeSearchMetrics & {
 		scope: 'isolated_roles';
 		cases: 36;
@@ -444,6 +455,32 @@ const validValidation = (result: OfficeCatalog['validation'], version: string) =
 		) &&
 		result.top3 <= result.cases &&
 		Object.keys(result).length === 9);
+
+const validSearchLanguages = (catalog: OfficeCatalog) => {
+	const groups = catalog.search_languages;
+	if (groups === undefined) return true;
+	if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.keys(groups).length)
+		return false;
+	return Object.keys(groups).every((name) => {
+		if (name !== 'validation' && name !== 'role_validation') return false;
+		const overall = catalog[name];
+		const group = groups[name];
+		if (!overall || !group || typeof group !== 'object' || Object.keys(group).length !== 3)
+			return false;
+		const rows = [group.zh, group.en, group.ja];
+		return (
+			rows.every(
+				(r) =>
+					r && typeof r === 'object' && Object.keys(r).length === 5 &&
+					r.cases === overall.cases / 3 && r.samples === r.cases * 6 &&
+					isCount(r.top1) && isCount(r.top3) && r.top1 <= r.top3 && r.top3 <= r.cases &&
+					Number.isFinite(r.p95_ms) && r.p95_ms > 0 && r.p95_ms < 60000
+			) &&
+			rows.reduce((n, r) => n + r.top1, 0) === overall.top1 &&
+			rows.reduce((n, r) => n + r.top3, 0) === overall.top3
+		);
+	});
+};
 
 const validReview = (row: OfficeReviewedSystem) =>
 	portfolioSystems.includes(row?.system) &&
@@ -560,7 +597,19 @@ function validUpdateReceipt(index: OfficeCatalog['index']) {
 		!receipt || Object.keys(receipt).length !== 2 || !validSecond(receipt.at) ||
 		receipt.at < (index.updated_at ?? 0)
 	) return false;
-	if (receipt.outcome === 'failed') return (index.failures ?? 0) > 0;
+	if (receipt.outcome === 'failed') {
+		if ((index.failures ?? 0) > 0) return true;
+		// A capacity refusal records a failed operation but leaves the checked
+		// generation intact. The source may since have changed or gone offline.
+		return (
+			index.failures === 0 && index.paused === true && index.automation === 'paused' &&
+			index.retry_at === null && index.generation >= 2 && index.updated_at !== null &&
+			index.previous_generation === index.generation - 1 &&
+			index.history?.[0]?.updated_at === index.updated_at &&
+			((index.status === 'source_unavailable' && index.source_delta === undefined) ||
+				((index.status === 'ready' || index.status === 'stale') && index.source_delta !== undefined))
+		);
+	}
 	if (!index.generation || !index.updated_at || index.failures) return false;
 	if (receipt.outcome === 'restored') return index.generation >= 3 && index.paused === true;
 	return receipt.outcome === 'synced' && index.paused === false;
@@ -867,6 +916,7 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 		!validRetrieval(result.retrieval, result.source_catalog.version) ||
 		!validValidation(result.validation, result.source_catalog.version) ||
 		!validRoleValidation(result.role_validation, result.source_catalog.version) ||
+		!validSearchLanguages(result) ||
 		(result.source_deployment_status === 'source_version_confirmed') !==
 			(result.source_verified_at !== null) ||
 		!validIndex(result.index, result.source_catalog.navigation_candidates, result.permissions) ||

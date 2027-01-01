@@ -24,7 +24,7 @@ const source = {
 	by_channel: { web: 119, api: 1034, protocol: 71, action: 6 },
 	navigation_candidates: 90,
 	held: 1140,
-	reviewed_held_relations: 183,
+	reviewed_held_relations: 206,
 	reviewed_effects: { distinct: 11, may_lock: 8, may_initialize: 8, may_contact_provider: 1, may_archive_pdf: 2 },
 	reviewed_navigation: 72,
 	executable: 0
@@ -877,7 +877,7 @@ describe('THERE business catalog', () => {
 		{ reviewed_effects: {} },
 		{ reviewed_effects: { ...source.reviewed_effects, distinct: 7 } },
 		{ reviewed_effects: { ...source.reviewed_effects, distinct: 21 } },
-		{ reviewed_effects: { ...source.reviewed_effects, distinct: 184, may_lock: 184 } },
+		{ reviewed_effects: { ...source.reviewed_effects, distinct: 207, may_lock: 207 } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_initialize: false } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_lock: -1 } },
 		{ reviewed_effects: { ...source.reviewed_effects, may_archive_pdf: 1.5 } },
@@ -996,6 +996,37 @@ describe('THERE business catalog', () => {
 	};
 
 	const roleCheck = { ...validation, scope: 'isolated_roles', cases: 36, samples: 216, top1: 29, top3: 35 };
+
+	const byLanguage = {
+		zh: { cases: 12, samples: 72, top1: 10, top3: 11, p95_ms: 0.808 },
+		en: { cases: 12, samples: 72, top1: 10, top3: 12, p95_ms: 1.263 },
+		ja: { cases: 12, samples: 72, top1: 9, top3: 12, p95_ms: 0.799 }
+	};
+
+	it('accepts a matching trilingual report with the original question denominator', async () => {
+		setup({ ...overview, role_validation: roleCheck, search_languages: { role_validation: byLanguage } });
+		expect((await getOfficeCatalog('test-session')).search_languages?.role_validation).toEqual(byLanguage);
+	});
+
+	it.each([
+		{ cases: 13 }, { samples: 12 }, { top1: -1 }, { top3: 10 }, { top1: 12 },
+		{ top3: 13 }, { top1: true }, { top1: 9 }, { p95_ms: 0 }, { p95_ms: '1' },
+		{ p95_ms: 60000 }, { query: 'redacted' }
+	])('rejects inconsistent per-language values', async (patch) => {
+		const group = { ...byLanguage, zh: { ...byLanguage.zh, ...patch } };
+		setup({ ...overview, role_validation: roleCheck, search_languages: { role_validation: group } });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	it.each([
+		null, {}, [], { validation: byLanguage }, { regression: byLanguage },
+		{ role_validation: { ...byLanguage, ja: null } },
+		{ role_validation: { ...byLanguage, fr: byLanguage.en } },
+		{ role_validation: { zh: byLanguage.zh, en: byLanguage.en } }
+	])('rejects unregistered metrics, incomplete and orphaned languages', async (search_languages) => {
+		setup({ ...overview, role_validation: roleCheck, search_languages });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
 
 	it('separates role-specific results from broad coverage', async () => {
 		setup({ ...overview, retrieval, validation, role_validation: roleCheck });
@@ -1122,6 +1153,37 @@ describe('THERE business catalog', () => {
 
 	it('rejects duplicate historical systems', async () => {
 		setup({ ...overview, reviewed_systems: [historical, historical] });
+		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
+	});
+
+	const blocked = {
+		...overview.index, generation: 2, previous_generation: 1, failures: 0,
+		paused: true, next_check: null, retry_at: null, automation: 'paused',
+		last_update: { at: 1800000001, outcome: 'failed' },
+		source_delta: { added: 0, removed: 0, changed: 0 },
+		history: [2, 1].map((generation) => ({
+			generation, version: '576', added: 1, removed: 0, changed: 0,
+			updated_at: 1800000000, matches_source: generation === 2
+		}))
+	};
+
+	it('shows a declined rollback independently from a healthy paused index', async () => {
+		setup({ ...overview, index: blocked });
+		const result = await getOfficeCatalog('test-session');
+		expect(result.index.last_update).toEqual(blocked.last_update);
+		expect(result.permissions.rollback).toBe(false);
+	});
+
+	it.each([
+		{ automation: 'off', paused: false },
+		{ generation: 1, previous_generation: null, history: blocked.history.slice(1) },
+		{ failures: undefined },
+		{ retry_at: 1800001000 },
+		{ updated_at: null },
+		{ history: undefined },
+		{ status: 'failed' }
+	])('rejects a paused failure without coherent index evidence', async (patch) => {
+		setup({ ...overview, index: { ...blocked, ...patch } });
 		await expect(getOfficeCatalog('test-session')).rejects.toMatchObject({ status: 403 });
 	});
 

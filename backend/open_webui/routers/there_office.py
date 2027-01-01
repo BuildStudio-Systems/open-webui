@@ -337,6 +337,15 @@ def project_optional(projection, rights, reviewed, rechecked, automatic, now):
     # A cached inventory must never provide either optional projection.
     projection.pop('reviewed_systems', None)
     projection.pop('operations', None)
+    # Keep each nine-field score compatible with a previously loaded client.
+    projection.pop('search_languages', None)
+    breakdown = {}
+    for name in ('validation', 'role_validation'):
+        metric = projection.get(name)
+        if metric and 'languages' in metric:
+            breakdown[name] = metric.pop('languages')
+    if breakdown:
+        projection['search_languages'] = breakdown
     if office_portfolio.INVENTORY in rights and reviewed:
         projection['reviewed_systems'] = office_portfolio.project(reviewed, rights, automatic, now)
     if office_status.GRANT in rights and rechecked:

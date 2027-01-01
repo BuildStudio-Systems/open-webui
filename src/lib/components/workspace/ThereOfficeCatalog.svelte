@@ -28,6 +28,7 @@
 		system?: OfficePortfolioSystem
 	) => Promise<OfficeUpdateReceipt>;
 
+	const languages = [['zh', 'Chinese'], ['en', 'English'], ['ja', 'Japanese']] as const;
 	const sourceLabels: Record<OfficeCatalog['source_deployment_status'], string> = {
 		source_version_confirmed: 'Deployed version verified',
 		unverified: 'Deployment unverified',
@@ -798,6 +799,7 @@
 				{@const scoped = metric.scope === 'isolated_roles'}
 				{@const validation = scoped || metric.scope === 'isolated_validation'}
 				{@const denominator = number.format(validation ? metric.cases : metric.samples)}
+				{@const split = validation ? snapshot.search_languages?.[scoped ? 'role_validation' : 'validation'] : undefined}
 				<section
 					data-office-metric={scoped ? 'roles' : validation ? 'validation' : 'regression'}
 					class="space-y-3 rounded-2xl border border-gray-200 p-4 sm:p-5 dark:border-gray-800"
@@ -858,6 +860,22 @@
 							<dd>{number.format(metric.p95_ms)} ms</dd>
 						</div>
 					</dl>
+					{#if split}
+						<details data-office-languages class="border-t border-gray-100 pt-2 dark:border-gray-800">
+							<summary class="cursor-pointer py-1 font-medium">{$i18n.t('Results by language')}</summary>
+							{#each languages as [code, label]}
+								{@const row = split[code]}
+								<div data-language={code} class="mt-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+									<span class="font-medium">{$i18n.t(label)}</span>
+									<dl class="flex flex-wrap gap-x-3 text-xs tabular-nums">
+										<div class="flex gap-1"><dt class={secondary}>Top-1</dt><dd>{row.top1}/{row.cases}</dd></div>
+										<div class="flex gap-1"><dt class={secondary}>Top-3</dt><dd>{row.top3}/{row.cases}</dd></div>
+										<div class="flex gap-1"><dt class={secondary}>p95</dt><dd>{number.format(row.p95_ms)} ms</dd></div>
+									</dl>
+								</div>
+							{/each}
+						</details>
+					{/if}
 				</section>
 			{/if}
 		{/each}

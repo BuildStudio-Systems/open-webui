@@ -489,6 +489,10 @@ async def verify_copy(db, payload, signature, *, window, expected_sha256, confir
         await _confirm_custody(confirm_custody, run, expected_sha256)
         await _verify_target(db, run, scope)
         await _confirm_custody(confirm_custody, run, expected_sha256)
+        # The final authority wait runs without a database transaction.
+        # Recheck identity, schedule and grants after it, under the original
+        # deadline. Do not reissue a challenge or rescan the full history.
+        await _verify_target(db, run, scope)
     return True
 
 

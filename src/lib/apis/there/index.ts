@@ -410,6 +410,7 @@ type WorkflowRegression<Scope extends string> = OfficeSearchMetrics & {
 };
 
 export type OfficeCatalog = {
+	session_valid_for_ms: number;
 	status: 'ok';
 	system: 'finance';
 	source_catalog: OfficeCatalogInventory;
@@ -1049,6 +1050,8 @@ async function catalogRequest<T>(token: string, path: string, init: RequestInit)
 }
 
 export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
+	const wall = Date.now();
+	const start = performance.now();
 	const result = await catalogRequest<OfficeCatalog>(token, '/office/catalog', {
 		signal,
 		redirect: 'error'
@@ -1056,6 +1059,9 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	if (
 		result?.status !== 'ok' ||
 		result.system !== 'finance' ||
+		!Number.isSafeInteger(result.session_valid_for_ms) ||
+		result.session_valid_for_ms < 1 ||
+		result.session_valid_for_ms > 180000 ||
 		!validFinanceSource(result.source_catalog) ||
 		!validCandidates(result) ||
 		!deploymentStatuses.includes(result.source_deployment_status) ||
@@ -1097,6 +1103,12 @@ export const getOfficeCatalog = async (token: string, signal?: AbortSignal) => {
 	}
 	for (const row of result.reviewed_systems ?? []) {
 		restrictPortfolioIndex(row, result.access?.portfolio);
+	}
+	// The workspace also uses this GET to decide whether to offer the catalog tab.
+	const elapsed = performance.now() - start;
+	const wallElapsed = Date.now() - wall;
+	if (!(elapsed >= 0 && wallElapsed >= 0 && Math.max(elapsed, wallElapsed) < result.session_valid_for_ms)) {
+		throw new ThereRequestError(403, 'Catalog unavailable');
 	}
 	return result;
 };

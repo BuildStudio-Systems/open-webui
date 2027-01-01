@@ -41,6 +41,7 @@ const source = {
 const overview = {
 	status: 'ok',
 	system: 'finance',
+	session_valid_for_ms: 180000,
 	source_catalog: source,
 	source_deployment_status: 'unverified',
 	source_verified_at: null,
@@ -622,6 +623,38 @@ describe('Finance source access and verification', () => {
 		source_deployment_status: 'source_version_confirmed',
 		source_verified_at: 1800000000.125
 	};
+
+	it.each([undefined, null, '500', false, -1, 0, 1.5, 180001, Number.MAX_SAFE_INTEGER])(
+		'rejects a missing or invalid catalog login lifetime (%s)',
+		async (session_valid_for_ms) => {
+			await expect(load({ session_valid_for_ms })).rejects.toMatchObject({ status: 403 });
+		}
+	);
+
+	it.each([1, 180000])('accepts a bounded catalog login lifetime of %i ms', async (session_valid_for_ms) => {
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+		const wall = vi.spyOn(Date, 'now').mockReturnValue(100);
+		try {
+			expect((await load({ session_valid_for_ms })).session_valid_for_ms).toBe(session_valid_for_ms);
+		} finally {
+			clock.mockRestore();
+			wall.mockRestore();
+		}
+	});
+
+	it.each([[0, 5], [5, 0], [5, 5], [-1, 1], [1, -1]])(
+		'rejects elapsed or regressed clocks during a catalog probe (%i, %i)',
+		async (elapsed, wallElapsed) => {
+			const clock = vi.spyOn(performance, 'now').mockReturnValueOnce(100).mockReturnValue(100 + elapsed);
+			const wall = vi.spyOn(Date, 'now').mockReturnValueOnce(100).mockReturnValue(100 + wallElapsed);
+			try {
+				await expect(load({ session_valid_for_ms: 5 })).rejects.toMatchObject({ status: 403 });
+			} finally {
+				clock.mockRestore();
+				wall.mockRestore();
+			}
+		}
+	);
 
 	it('uses the GET start time for expiration including time in transit', async () => {
 		const catalog = await load({ ...confirmed, source_valid_for_ms: 300000 });

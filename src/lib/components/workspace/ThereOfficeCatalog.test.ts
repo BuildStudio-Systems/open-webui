@@ -52,6 +52,7 @@ function overview(generation: number, rollback = true): OfficeCatalog {
 	return {
 		status: 'ok',
 		system: 'finance',
+		session_valid_for_ms: 180000,
 		source_catalog: {
 			version: '576', catalog_status: 'released_source', total: 90,
 			by_channel: { web: 90, api: 0, protocol: 0, action: 0 }, navigation_candidates: 90,
@@ -127,6 +128,104 @@ describe('Office catalog refresh lifecycle', () => {
 	afterEach(() => {
 		cleanup?.();
 		vi.useRealTimers();
+	});
+
+	it.each(['finance', 'share'] as const)('expires the %s confirmation before polling', async (scope) => {
+		const page = mount();
+		page.getOfficeCatalog.mockResolvedValueOnce({ ...reviewed(3), session_valid_for_ms: 1500 });
+		page.start();
+		await vi.advanceTimersByTimeAsync(1000);
+		if (scope === 'share') page.select();
+		else page.confirm();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(page.state.snapshot).toBeNull();
+		expect(page.state.portfolioConfirm).toBeUndefined();
+		expect(page.state.confirming).toBe(false);
+		expect(page.onDenied).toHaveBeenCalledTimes(1);
+		await page.refresh('rollback');
+		page.browser.dispatchEvent(new Event('focus'));
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(1);
+		expect(page.submit).not.toHaveBeenCalled();
+		expect(page.onDenied).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['sync', 'rollback'] as const)('does not renew the display during a delayed %s', async (action) => {
+		const page = mount();
+		const write = deferred<{ status: 'applied' }>();
+		page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(3), session_valid_for_ms: 1000 });
+		page.submit.mockReturnValueOnce(write.promise);
+		page.start();
+		await vi.advanceTimersByTimeAsync(0);
+		if (action === 'rollback') page.confirm();
+		const outstanding = page.refresh(action);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(page.onDenied).toHaveBeenCalledTimes(1);
+		expect(page.submit.mock.calls[0][2].aborted).toBe(true);
+		write.resolve({ status: 'applied' });
+		await outstanding;
+		expect(page.state.receipt).toBeUndefined();
+		expect(page.state.catalogOutcome).toBe(false);
+		expect(page.getOfficeCatalog).toHaveBeenCalledTimes(1);
+		expect(page.submit).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['first', 'manual', 'poll', 'readback'] as const)(
+		'discards a %s read received after the login limit',
+		async (phase) => {
+			const page = mount();
+			const late = deferred<OfficeCatalog>();
+			if (phase !== 'first')
+				page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(3), session_valid_for_ms: 61000 });
+			page.getOfficeCatalog.mockReturnValueOnce(late.promise);
+			page.submit.mockResolvedValue({ status: 'applied' });
+			page.start();
+			await vi.advanceTimersByTimeAsync(0);
+			if (phase === 'manual') void page.refresh();
+			if (phase === 'readback') void page.refresh('sync');
+			if (phase === 'poll') page.confirm();
+			await vi.advanceTimersByTimeAsync(61001);
+			late.resolve({ ...overview(4), operations: sampleStatus(), session_valid_for_ms: phase === 'first' ? 1000 : 120000 });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(page.state.snapshot).toBeNull();
+			expect(page.state.confirming).toBe(false);
+			expect(page.state.operations).toBeUndefined();
+			expect(page.state.message).toBe('');
+			expect(page.onDenied).toHaveBeenCalledTimes(1);
+			expect(page.submit).toHaveBeenCalledTimes(phase === 'readback' ? 1 : 0);
+		}
+	);
+
+	it('cancels the old timer only after a successful authorized refresh', async () => {
+		const page = mount();
+		page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(2), session_valid_for_ms: 61000 })
+			.mockResolvedValueOnce({ ...overview(3), session_valid_for_ms: 5000 });
+		page.start();
+		await vi.advanceTimersByTimeAsync(61000);
+		expect(page.state.snapshot?.index.generation).toBe(3);
+		expect(page.onDenied).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(page.state.snapshot).toBeNull();
+		expect(page.onDenied).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['sync', 'focus', 'rollback'] as const)('checks elapsed wall time before %s after sleep', async (trigger) => {
+		const page = mount();
+		const wall = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+		try {
+			page.getOfficeCatalog.mockResolvedValueOnce({ ...overview(2), session_valid_for_ms: 3000 });
+			page.start();
+			await vi.advanceTimersByTimeAsync(0);
+			page.confirm();
+			wall.mockReturnValue(13_001);
+			if (trigger === 'focus') page.browser.dispatchEvent(new Event('focus'));
+			else await page.refresh(trigger);
+			expect(page.onDenied).toHaveBeenCalledTimes(1);
+			expect(page.state.snapshot).toBeNull();
+			expect(page.submit).not.toHaveBeenCalled();
+		} finally {
+			wall.mockRestore();
+		}
 	});
 
 	it('compiles the real Svelte component', () => {

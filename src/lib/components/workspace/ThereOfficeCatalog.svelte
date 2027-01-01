@@ -172,6 +172,60 @@
 		timeStyle: 'short'
 	});
 
+	let displayTimer: number | undefined;
+	// This deadline also covers polls, manual writes and their readback.
+	// Clearing the UI before a write must not cancel the login deadline.
+	let display: { start: number; wall: number; duration: number } | undefined;
+	let closed = false;
+
+	function releaseDisplay() {
+		window.clearTimeout(displayTimer);
+		display = undefined;
+	}
+
+	function expire() {
+		if (closed) return;
+		closed = true;
+		releaseDisplay();
+		clear();
+		onDenied();
+	}
+
+	function hasTime() {
+		if (closed) return false;
+		if (sessionToken !== localStorage.token) {
+			expire();
+			return false;
+		}
+		if (!display) return true;
+		const elapsed = performance.now() - display.start;
+		const wall = Date.now() - display.wall;
+		if (elapsed >= 0 && wall >= 0 && Math.max(elapsed, wall) < display.duration) return true;
+		expire();
+		return false;
+	}
+
+	function bindDisplay(start: number, wall: number, duration: number) {
+		releaseDisplay();
+		const lease = { start, wall, duration };
+		display = lease;
+		if (!hasTime()) return false;
+		const left = duration - Math.max(performance.now() - start, Date.now() - wall);
+		if (!(left >= 1)) {
+			expire();
+			return false;
+		}
+		displayTimer = window.setTimeout(() => {
+			if (display === lease) expire();
+		}, Math.floor(left));
+		return true;
+	}
+
+	function suspend() {
+		releaseDisplay();
+		clear();
+	}
+
 	function clearConfirmation() {
 		confirming = false;
 		portfolioConfirm = undefined;
@@ -223,11 +277,7 @@
 	}
 
 	function isCurrent(signal: AbortSignal) {
-		if (signal.aborted) return false;
-		if (sessionToken === localStorage.token) return true;
-		clear();
-		onDenied();
-		return false;
+		return !signal.aborted && hasTime();
 	}
 
 	const denied = (error: unknown) =>
@@ -305,7 +355,7 @@
 	}
 
 	async function refresh(action?: 'sync' | 'rollback', target?: OfficeReviewedSystem, polling = false) {
-		if (busy || document.hidden) return;
+		if (busy || document.hidden || !hasTime()) return;
 		const system = target?.system;
 		const prior = system
 			? snapshot?.reviewed_systems?.find((row) => row.system === system)
@@ -360,10 +410,11 @@
 					allowNext: outcome === 'duplicate' || outcome === 'unconfirmed' || outcome === 'conflict'
 				};
 			}
+			const wall = Date.now();
 			const requestedAt = performance.now();
 			const focus = !blurred && document.hasFocus() ? focusEpoch : -1;
 			const next = await getOfficeCatalog(sessionToken, signal);
-			if (isCurrent(signal)) {
+			if (isCurrent(signal) && bindDisplay(requestedAt, wall, next.session_valid_for_ms)) {
 				const status = next.operations;
 				// The main catalog and its verification timer can outlive this short lease.
 				delete next.operations;
@@ -374,7 +425,7 @@
 				failed = false;
 				window.clearTimeout(verificationTimer);
 				updateVerification(next, requestedAt, signal);
-				if (status && next.access?.inventory && !document.hidden) {
+				if (status && next.access?.inventory && !document.hidden && isCurrent(signal)) {
 					const remaining = officeOperationsRemaining(status, requestedAt);
 					if (remaining > 0) {
 						operationsUntil = requestedAt + status.valid_for_ms;
@@ -386,8 +437,7 @@
 		} catch (error) {
 			if (!isCurrent(signal)) return;
 			if (denied(error)) {
-				clear();
-				onDenied();
+				expire();
 			} else {
 				clearOperations();
 				window.clearTimeout(verificationTimer);
@@ -410,29 +460,21 @@
 
 	onMount(() => {
 		sessionToken = localStorage.token;
-		const visibility = () => (document.hidden ? clear() : void refresh());
+		const visibility = () => (document.hidden ? suspend() : void refresh());
 		const restore = (event: PageTransitionEvent) => {
 			if (event.persisted && !snapshot) void refresh();
 		};
-		const checkSession = () => {
-			if (localStorage.token !== sessionToken) {
-				clear();
-				onDenied();
-			}
-		};
+		const checkSession = () => { hasTime(); };
 		const regainFocus = () => {
 			blurred = false;
 			checkSession();
 			resumeOperations();
 		};
 		const tokenChanged = (event: StorageEvent) => {
-			if (!event.key || event.key === 'token') {
-				clear();
-				onDenied();
-			}
+			if (!event.key || event.key === 'token') expire();
 		};
 		document.addEventListener('visibilitychange', visibility);
-		window.addEventListener('pagehide', clear);
+		window.addEventListener('pagehide', suspend);
 		window.addEventListener('pageshow', restore);
 		window.addEventListener('focus', regainFocus);
 		// Same-tab account changes do not dispatch storage events.
@@ -444,9 +486,10 @@
 		}, 60_000);
 		void refresh();
 		return () => {
-			clear();
+			closed = true;
+			suspend();
 			document.removeEventListener('visibilitychange', visibility);
-			window.removeEventListener('pagehide', clear);
+			window.removeEventListener('pagehide', suspend);
 			window.removeEventListener('pageshow', restore);
 			window.removeEventListener('focus', regainFocus);
 			window.clearInterval(sessionCheck);
@@ -940,7 +983,7 @@
 						type="button"
 						class={button}
 						disabled={busy || index.previous_generation == null || confirming || !!portfolioConfirm}
-						on:click={() => (confirming = true)}
+						on:click={() => { if (hasTime()) confirming = true; }}
 					>
 						<ClockRotateRight />{$i18n.t('Roll back index')}
 					</button>
@@ -1308,7 +1351,7 @@
 												data-portfolio-action="rollback"
 												class="{button} max-w-full"
 												disabled={busy || confirming || !!portfolioConfirm}
-												on:click={() => (portfolioConfirm = row)}
+												on:click={() => { if (hasTime()) portfolioConfirm = row; }}
 											>
 												{$i18n.t('Roll back historical index')}
 											</button>

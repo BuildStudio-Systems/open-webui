@@ -572,42 +572,59 @@ async def catalog(request: Request, user=Depends(get_verified_user)):
                 await session_after_proof(request, user)
             if db.get_bind().dialect.name == 'sqlite':
                 rights, automatic, reviewed = await sqlite_delivery(user, rights, automatic, details, reviewed)
-            if getattr(request.app.state, 'office_automatic', False) is not True:
-                automatic = set()
-            now = int(session_time(request))
-            if source is not getattr(request.app.state, 'office_source', None):
-                reject(403)
-            index.schedule(details, ('finance.sync', 'write') in automatic, now)
-            if finalize:
-                finalize()
-            if (
-                projection.get('source_deployment_status') == 'source_version_confirmed'
-                and (
-                    getattr(request.app.state, 'office_attest', None) is not owner
-                    or getattr(source, 'release_owner', None) is not owner
-                )
-            ):
-                projection.update(source_deployment_status='unavailable', source_verified_at=None)
-                projection.pop('source_valid_for_ms', None)
-            check_deadline(request)
-            login_left = request.state.office_session[1] - request.state.office_clock[1]
-            project_optional(projection, rights, reviewed, rechecked, automatic, now, login_left)
-            permissions = {
-                'sync': not details.get('publication_unverified') and ('finance.sync', 'write') in rights,
-                'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
-            }
-            return {
-                **projection,
-                'index': details,
-                'permissions': permissions,
-                'access': {
-                    'inventory': True,
-                    'portfolio': extra in rights,
-                    **permissions,
-                    'business_data': False,
-                    'execute': False,
-                },
-            }
+        # Closing the outer session can wait for a rollback or the connection
+        # pool. Project the audited read snapshot only after that last await.
+        # Do not renew evidence, query the database or call a provider here.
+        if getattr(request.app.state, 'office_automatic', False) is not True:
+            automatic = set()
+        now = int(session_time(request))
+        if source is not getattr(request.app.state, 'office_source', None):
+            reject(403)
+        index.schedule(details, ('finance.sync', 'write') in automatic, now)
+        if finalize:
+            finalize()
+        if (
+            projection.get('source_deployment_status') == 'source_version_confirmed'
+            and (
+                getattr(request.app.state, 'office_attest', None) is not owner
+                or getattr(source, 'release_owner', None) is not owner
+            )
+        ):
+            projection.update(source_deployment_status='unavailable', source_verified_at=None)
+            projection.pop('source_valid_for_ms', None)
+        check_deadline(request)
+        login_left = request.state.office_session[1] - request.state.office_clock[1]
+        project_optional(projection, rights, reviewed, rechecked, automatic, now, login_left)
+        # Bound the entire display, even when the optional status and
+        # release proof are absent. Never return a session identifier.
+        session_time(request)
+        display_ms = min(180_000, int(
+            (request.state.office_session[1] - request.state.office_clock[1]) * 1000
+        ))
+        if display_ms < 1:
+            reject(403)
+        if 'source_valid_for_ms' in projection:
+            projection['source_valid_for_ms'] = min(display_ms, projection['source_valid_for_ms'])
+        if 'operations' in projection:
+            summary = projection['operations']
+            summary['valid_for_ms'] = min(display_ms, summary['valid_for_ms'])
+        permissions = {
+            'sync': not details.get('publication_unverified') and ('finance.sync', 'write') in rights,
+            'rollback': rollback_eligible and ('finance.rollback', 'write') in rights,
+        }
+        return {
+            **projection,
+            'session_valid_for_ms': display_ms,
+            'index': details,
+            'permissions': permissions,
+            'access': {
+                'inventory': True,
+                'portfolio': extra in rights,
+                **permissions,
+                'business_data': False,
+                'execute': False,
+            },
+        }
     except (OSError, ValueError, SQLAlchemyError, index.SourceFailure):
         reject(503)
 
